@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"time"
 
-	gocli "github.com/budimanlai/go-cli"
+	gocli "github.com/Volta-Global/go-cli"
 )
 
 func Clearlog(c *gocli.Cli) {

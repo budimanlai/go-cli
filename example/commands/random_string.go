@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 
-	gocli "github.com/budimanlai/go-cli"
+	gocli "github.com/Volta-Global/go-cli"
 )
 
 const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

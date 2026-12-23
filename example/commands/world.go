@@ -3,7 +3,7 @@ package commands
 import (
 	"fmt"
 
-	gocli "github.com/budimanlai/go-cli"
+	gocli "github.com/Volta-Global/go-cli"
 )
 
 func World(c *gocli.Cli) {

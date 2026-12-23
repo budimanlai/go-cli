@@ -11,8 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	goargs "github.com/budimanlai/go-args"
-	goconfig "github.com/budimanlai/go-config"
+	goargs "github.com/Volta-Global/go-args"
+	goconfig "github.com/Volta-Global/go-config"
 )
 
 type CliHandler = func(c *Cli)

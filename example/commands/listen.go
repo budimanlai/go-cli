@@ -3,7 +3,7 @@ package commands
 import (
 	"time"
 
-	gocli "github.com/budimanlai/go-cli"
+	gocli "github.com/Volta-Global/go-cli"
 )
 
 func Listen(c *gocli.Cli) {
