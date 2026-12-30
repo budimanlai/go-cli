@@ -14,10 +14,6 @@ import (
 	"time"
 )
 
-// userHZ is the unit of the start time in /proc/<pid>/stat (USER_HZ, 100 on
-// every mainstream Linux architecture).
-const userHZ = 100
-
 // processAlive reports whether pid names a live process. Zombies (exited but
 // not yet reaped) count as dead. A process of another user counts as alive.
 func processAlive(pid int) bool {
@@ -50,41 +46,19 @@ func readProcInfo(pid int) (procInfo, error) {
 	if err != nil {
 		return info, err
 	}
-	info.start = btime.Add(time.Duration(st.startTicks) * time.Second / userHZ)
+	info.start = procStartTime(btime, st.startTicks)
 	return info, nil
-}
-
-// procStat holds the fields used from /proc/<pid>/stat.
-type procStat struct {
-	state      string
-	session    int
-	startTicks uint64 // start time in clock ticks since boot
 }
 
 // readProcStat parses /proc/<pid>/stat.
 func readProcStat(pid int) (procStat, error) {
-	var st procStat
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return st, err
+		return procStat{}, err
 	}
-	// "pid (comm) state ppid pgrp session ... starttime ...": comm may
-	// contain spaces and parentheses.
-	i := bytes.LastIndexByte(data, ')')
-	if i < 0 {
-		return st, fmt.Errorf("unexpected /proc/%d/stat format", pid)
-	}
-	fields := strings.Fields(string(data[i+1:]))
-	// fields[0] is field 3 (state); session is field 6, starttime field 22.
-	if len(fields) < 20 {
-		return st, fmt.Errorf("unexpected /proc/%d/stat format", pid)
-	}
-	st.state = fields[0]
-	if st.session, err = strconv.Atoi(fields[3]); err != nil {
-		return st, fmt.Errorf("unexpected /proc/%d/stat session: %w", pid, err)
-	}
-	if st.startTicks, err = strconv.ParseUint(fields[19], 10, 64); err != nil {
-		return st, fmt.Errorf("unexpected /proc/%d/stat start time: %w", pid, err)
+	st, err := parseProcStat(data)
+	if err != nil {
+		return st, fmt.Errorf("/proc/%d/stat: %w", pid, err)
 	}
 	return st, nil
 }

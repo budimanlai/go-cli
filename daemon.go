@@ -1,6 +1,7 @@
 package gocli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -106,6 +107,49 @@ func classifyLiveProcess(info procInfo, written time.Time, binaryName, selfExe s
 		return pidLegacy, ""
 	}
 	return pidUnverified, fmt.Sprintf("process %q (%s) is not %s", info.argv0, info.exe, binaryName)
+}
+
+// procStat holds the fields used from /proc/<pid>/stat (Linux).
+type procStat struct {
+	state      string
+	session    int
+	startTicks uint64 // start time in clock ticks since boot
+}
+
+// parseProcStat parses the content of /proc/<pid>/stat:
+// "pid (comm) state ppid pgrp session ... starttime ...". comm may contain
+// spaces and parentheses, so fields are counted from the last ')'.
+func parseProcStat(data []byte) (procStat, error) {
+	var st procStat
+	i := bytes.LastIndexByte(data, ')')
+	if i < 0 {
+		return st, errors.New("unexpected format")
+	}
+	fields := strings.Fields(string(data[i+1:]))
+	// fields[0] is field 3 (state); session is field 6, starttime field 22.
+	if len(fields) < 20 {
+		return st, errors.New("unexpected format: too few fields")
+	}
+	st.state = fields[0]
+	var err error
+	if st.session, err = strconv.Atoi(fields[3]); err != nil {
+		return st, fmt.Errorf("unexpected session: %w", err)
+	}
+	if st.startTicks, err = strconv.ParseUint(fields[19], 10, 64); err != nil {
+		return st, fmt.Errorf("unexpected start time: %w", err)
+	}
+	return st, nil
+}
+
+// userHZ is the unit of the start time in /proc/<pid>/stat (USER_HZ, 100 on
+// every mainstream Linux architecture).
+const userHZ = 100
+
+// procStartTime converts a start time in clock ticks since boot to a time.
+// The tick length is computed first (10ms, exact): multiplying the ticks by
+// time.Second first would overflow int64 after ~2.9 years of uptime.
+func procStartTime(boot time.Time, ticks uint64) time.Time {
+	return boot.Add(time.Duration(ticks) * (time.Second / userHZ))
 }
 
 // pidText formats a PID for messages; 0 means it could not be read.

@@ -3,9 +3,11 @@ package gocli
 import (
 	"os"
 	"testing"
+	"time"
 
 	goargs "github.com/Volta-Global/go-args"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // parseArgs parses args the way the daemon process will.
@@ -77,4 +79,38 @@ func TestStartServiceRegistersCommands(t *testing.T) {
 func TestStartServiceRejectsSameCommand(t *testing.T) {
 	c := NewCli()
 	assert.Panics(t, func() { c.StartService("run", "run", func(*Cli) {}) })
+}
+
+// procStartTime used to compute ticks*time.Second first, which overflows
+// int64 after ~2.92 years of uptime and moved the start before boot.
+func TestProcStartTime(t *testing.T) {
+	boot := time.Unix(1_000_000_000, 0)
+	assert.Equal(t, boot.Add(time.Second), procStartTime(boot, 100))
+	assert.Equal(t, boot.Add(10*time.Millisecond), procStartTime(boot, 1))
+
+	ticks := uint64(10_000_000_000) // 10^8 s ≈ 3.17 years of uptime
+	got := procStartTime(boot, ticks)
+	assert.Equal(t, boot.Add(100_000_000*time.Second), got)
+	assert.True(t, got.After(boot))
+}
+
+func TestParseProcStat(t *testing.T) {
+	// Fields after comm: state ppid pgrp session tty tpgid flags minflt
+	// cminflt majflt cmajflt utime stime cutime cstime priority nice
+	// num_threads itrealvalue starttime ...
+	tail := " S 1 4321 4321 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 5 0 98765 1000 200"
+	st, err := parseProcStat([]byte("4321 (gocli.test)" + tail))
+	require.NoError(t, err)
+	assert.Equal(t, procStat{state: "S", session: 4321, startTicks: 98765}, st)
+
+	// comm may contain spaces and parentheses.
+	st, err = parseProcStat([]byte("4321 (my (app) 1)" + tail))
+	require.NoError(t, err)
+	assert.Equal(t, 4321, st.session)
+	assert.Equal(t, uint64(98765), st.startTicks)
+
+	for _, bad := range []string{"", "4321 gocli S 1", "4321 (x) S 1 2 3", "4321 (x) S 1 2 abc 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 98765", "4321 (x) S 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 -5"} {
+		_, err := parseProcStat([]byte(bad))
+		assert.Error(t, err, "%q", bad)
+	}
 }

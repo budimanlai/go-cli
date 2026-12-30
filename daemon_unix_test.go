@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -98,9 +99,51 @@ func TestRunLoopSIGHUPReloadsConfig(t *testing.T) {
 	assert.NotContains(t, out.String(), "Failed to load configuration")
 }
 
-// SIGHUP on a Cli whose config was never loaded loads it.
-func TestRunLoopSIGHUPLoadsConfigNotYetLoaded(t *testing.T) {
+// readConfigFor reads c.Config in a tight loop for d, to give the race
+// detector every chance to see a concurrent unlocked write.
+func readConfigFor(c *Cli, d time.Duration, bad *atomic.Int32) {
+	for end := time.Now().Add(d); time.Now().Before(end); {
+		if c.Config.GetString("database.hostname") != "127.0.0.1" {
+			bad.Add(1)
+		}
+	}
+}
+
+// Config files set but never loaded: RunLoop loads them before the first
+// OnLoop, and a SIGHUP while OnLoop keeps reading c.Config is only a locked
+// Reload (run with -race). Before, the first SIGHUP called go-config's Open,
+// which fills the map without its lock: "concurrent map read and map write".
+func TestRunLoopSIGHUPWithConfigNotLoadedByCaller(t *testing.T) {
 	path := writeConfig(t, testConfig)
+	c := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
+	t.Cleanup(func() { _ = c.Close() })
+	out := &syncBuffer{}
+	c.logOut = out
+
+	var sent atomic.Bool
+	var bad atomic.Int32
+	done := runLoopAsync(t, c, CliRunLoop{
+		OnLoop: func() {
+			if !sent.Swap(true) {
+				assert.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
+			}
+			readConfigFor(c, 20*time.Millisecond, &bad)
+			if strings.Contains(out.String(), "Configuration successfully reloaded.") {
+				c.Shutdown()
+			}
+		},
+	})
+	waitDone(t, done, 5*time.Second)
+
+	assert.Equal(t, int32(0), bad.Load(), "OnLoop saw the config unloaded or half loaded")
+	assert.Equal(t, "127.0.0.1", c.Config.GetString("database.hostname"))
+	assert.NotContains(t, out.String(), "Failed to load configuration")
+}
+
+// When the initial load failed, SIGHUP must not do the (unsafe) first load
+// while the loop runs: it is refused with a clear message.
+func TestRunLoopSIGHUPRefusesFirstLoadDuringLoop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "main.conf") // created after RunLoop started
 	c := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
 	t.Cleanup(func() { _ = c.Close() })
 	out := &syncBuffer{}
@@ -110,17 +153,19 @@ func TestRunLoopSIGHUPLoadsConfigNotYetLoaded(t *testing.T) {
 	done := runLoopAsync(t, c, CliRunLoop{
 		OnLoop: func() {
 			if !sent.Swap(true) {
+				assert.NoError(t, os.WriteFile(path, []byte(testConfig), 0o600))
 				assert.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
-				return
 			}
-			if strings.Contains(out.String(), "Configuration successfully reloaded.") {
+			_ = c.Config.GetString("database.hostname")
+			if strings.Contains(out.String(), ErrConfigNotLoaded.Error()) {
 				c.Shutdown()
 			}
 		},
 	})
 	waitDone(t, done, 5*time.Second)
 
-	assert.Equal(t, "127.0.0.1", c.Config.GetString("database.hostname"))
+	assert.Contains(t, out.String(), "Failed to load configuration")
+	assert.Equal(t, "", c.Config.GetString("database.hostname"))
 }
 
 // --- PID file and stop -----------------------------------------------------
@@ -614,4 +659,62 @@ func TestDaemonStartReportsChildFailure(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to start daemon")
 	_, statErr := os.Stat(c.pidFile)
 	assert.True(t, os.IsNotExist(statErr))
+}
+
+// Two starts racing: the early check must report a daemon that takes the lock
+// meanwhile as running, never as a lock-less legacy daemon. The fake daemon
+// below locks the file, writes a live PID, then empties and unlocks it, the
+// way a real daemon starts and stops. Before, the check probed the lock and
+// read the PID in two steps, and saw the live PID as unlocked in between.
+func TestPreStartCheckDuringConcurrentDaemonStart(t *testing.T) {
+	live := exec.Command("sleep", "30")
+	live.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	require.NoError(t, live.Start())
+	t.Cleanup(func() { _ = live.Process.Kill(); _ = live.Wait() })
+
+	oldWait, oldReads := lockProbeWait, lockedPIDReads
+	lockProbeWait = 0  // probe once, so the fake daemon's lock is seen as a daemon
+	lockedPIDReads = 1 // do not wait for the PID of a lock that is gone
+	t.Cleanup(func() { lockProbeWait, lockedPIDReads = oldWait, oldReads })
+
+	c := NewCliWithConfig(CliOptions{RuntimePath: t.TempDir()})
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			f, err := openPIDLock(c.pidFile, true)
+			if err != nil {
+				continue // the check holds it right now
+			}
+			_, _ = f.WriteAt([]byte(strconv.Itoa(live.Process.Pid)), 0)
+			time.Sleep(200 * time.Microsecond)
+			_ = f.Truncate(0)
+			_ = f.Close()
+		}
+	}()
+
+	var running, free int
+	for i := 0; i < 1500; i++ {
+		err := c.preStartCheck()
+		switch {
+		case err == nil:
+			free++
+		case errors.Is(err, ErrDaemonRunning):
+			running++
+		default:
+			close(stop)
+			wg.Wait()
+			t.Fatalf("iteration %d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	t.Logf("running=%d free=%d", running, free)
 }

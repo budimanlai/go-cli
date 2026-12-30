@@ -217,3 +217,51 @@ func TestLogConcurrentLinesDoNotInterleave(t *testing.T) {
 		assert.True(t, seen[fmt.Sprintf("message %d %s", i, strings.Repeat("x", 100))], "missing line %d", i)
 	}
 }
+
+// The first load is validated before c.Config is touched: a missing second
+// file leaves it empty instead of half filled.
+func TestTryLoadConfigFirstLoadIsValidated(t *testing.T) {
+	path := writeConfig(t, testConfig)
+	cli := NewCliWithConfig(CliOptions{ConfigFile: []string{path, filepath.Join(t.TempDir(), "missing.conf")}})
+	t.Cleanup(func() { _ = cli.Close() })
+
+	assert.Error(t, cli.TryLoadConfig())
+	assert.Equal(t, "", cli.Config.GetString("database.hostname"))
+	assert.False(t, cli.loaded.Load())
+}
+
+// Loading again once loaded is a locked reload, safe while other goroutines
+// read c.Config (run with -race).
+func TestTryLoadConfigAgainIsSafeWithConcurrentReads(t *testing.T) {
+	path := writeConfig(t, testConfig)
+	cli := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
+	cli.LoadConfig()
+	t.Cleanup(func() { _ = cli.Close() })
+	before := cli.Config
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = cli.Config.GetString("database.hostname")
+				}
+			}
+		}()
+	}
+	for i := 0; i < 20; i++ {
+		require.NoError(t, cli.TryLoadConfig())
+		require.NoError(t, cli.ReloadConfig())
+	}
+	close(stop)
+	wg.Wait()
+
+	assert.Same(t, before, cli.Config)
+	assert.Equal(t, "127.0.0.1", cli.Config.GetString("database.hostname"))
+}
