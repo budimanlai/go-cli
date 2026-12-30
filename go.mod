@@ -3,7 +3,7 @@ module github.com/budimanlai/go-cli
 go 1.23
 
 require (
-	github.com/budimanlai/go-args v0.0.1
+	github.com/budimanlai/go-args v0.0.3
 	github.com/budimanlai/go-config v0.0.6
 	github.com/stretchr/testify v1.5.1
 )

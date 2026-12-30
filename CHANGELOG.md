@@ -1,6 +1,15 @@
 # Changelog
 
-## v1.2.0 (unreleased)
+## v1.2.1 (2026-12-30)
+
+### Changed
+
+- Dependency `github.com/budimanlai/go-args` upgraded to v0.0.3 (security audit fixes:
+  per-argument parsing, no parameter injection or value truncation). Argument forms used by
+  go-cli (`run`, `start`, `stop`, `key=value`, `--key=value`, `--version`, `-v`) parse the same
+  as before.
+
+## v1.2.0 (2026-12-30)
 
 Security and reliability fixes from the code review/security audit of v1.1.0. The public API
 stays source compatible; the behaviour changes are listed below.

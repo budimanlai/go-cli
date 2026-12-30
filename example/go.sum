@@ -1,5 +1,5 @@
-github.com/budimanlai/go-args v0.0.1 h1:4prgT5lq4NdUU7GSrb7v5gGYajZD0v9v1s79DAWjwuI=
-github.com/budimanlai/go-args v0.0.1/go.mod h1:b0bfforNqR+7uI0xslP67t+5pztrU0vUnCTzeqXnS8o=
+github.com/budimanlai/go-args v0.0.3 h1:jk9QmaKOjSsa3TWF+4zktGqYt4r0tgSs/+FXtVwnDok=
+github.com/budimanlai/go-args v0.0.3/go.mod h1:b0bfforNqR+7uI0xslP67t+5pztrU0vUnCTzeqXnS8o=
 github.com/budimanlai/go-config v0.0.6 h1:PNXQ1hTyaPSxQGs/MJdhzJpfI7kWCshYjLIRfuLcwlA=
 github.com/budimanlai/go-config v0.0.6/go.mod h1:cNdJ3Pd/OSNrPekYRAymhlxsYl0ebHP17r+sMzyBI5Y=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
