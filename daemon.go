@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -18,7 +20,82 @@ var (
 	// ErrDaemonUnsupported is returned by the start/stop commands on platforms
 	// without daemon support.
 	ErrDaemonUnsupported = errors.New("daemon mode is not supported on this platform")
+	// ErrLegacyDaemon is wrapped by *LegacyDaemonError.
+	ErrLegacyDaemon = errors.New("legacy daemon without PID file lock")
 )
+
+// LegacyDaemonError is returned by the start and stop commands when the PID
+// file is not locked but names a live process that cannot be ruled out as a
+// daemon started by go-cli v1.1.0 (which did not lock the PID file). Neither
+// command touches such a process or its PID file.
+type LegacyDaemonError struct {
+	PID    int
+	Reason string
+}
+
+func (e *LegacyDaemonError) Error() string {
+	msg := fmt.Sprintf("legacy daemon pid %d is running without the PID file lock: "+
+		"stop it with the old binary or kill it manually", e.PID)
+	if e.Reason != "" {
+		msg += " (" + e.Reason + ")"
+	}
+	return msg
+}
+
+func (e *LegacyDaemonError) Unwrap() error { return ErrLegacyDaemon }
+
+// legacyStartSlack is how much later than the PID file's mtime a process may
+// appear to have started and still be the process the file was written for.
+// It absorbs clock adjustments and the coarse boot time used to compute the
+// start time; a PID reused within this window is not detected as reused.
+const legacyStartSlack = 5 * time.Minute
+
+// procInfo describes a live process.
+type procInfo struct {
+	argv0 string    // argv[0], empty when unknown
+	exe   string    // executable path, empty when unknown
+	start time.Time // start time, zero when unknown
+}
+
+// pidState classifies the PID found in a PID file that nobody holds the lock on.
+type pidState int
+
+const (
+	pidNone       pidState = iota // empty or unusable content: nothing to protect
+	pidDead                       // the process the file was written for is gone
+	pidLegacy                     // live lock-less daemon of this binary (verified)
+	pidUnverified                 // live process that may be a lock-less daemon
+)
+
+// classifyLiveProcess decides whether a live process with the PID from an
+// unlocked PID file (written at `written`) is the daemon that file was
+// written for. A process that started after the file was written got the PID
+// by reuse, so the original process is dead. Otherwise it is accepted as a
+// lock-less daemon of this binary when its executable is ours or its argv[0]
+// has the binary name the PID file is named after.
+func classifyLiveProcess(info procInfo, written time.Time, binaryName, selfExe string) (pidState, string) {
+	if info.start.IsZero() {
+		return pidUnverified, "cannot read the process start time on this platform"
+	}
+	if info.start.After(written.Add(legacyStartSlack)) {
+		return pidDead, "PID reused by a process started after the PID file was written"
+	}
+	if info.exe != "" && selfExe != "" && info.exe == selfExe {
+		return pidLegacy, ""
+	}
+	if info.argv0 != "" && filepath.Base(info.argv0) == binaryName {
+		return pidLegacy, ""
+	}
+	return pidUnverified, fmt.Sprintf("process %q (%s) is not %s", info.argv0, info.exe, binaryName)
+}
+
+// pidText formats a PID for messages; 0 means it could not be read.
+func pidText(pid int) string {
+	if pid <= 0 {
+		return "pid unknown"
+	}
+	return "pid " + strconv.Itoa(pid)
+}
 
 // daemonEnv marks the process started by the start command. Its value is the
 // file descriptor the child uses to report that it is ready.

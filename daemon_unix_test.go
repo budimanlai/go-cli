@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -143,15 +144,11 @@ func TestStopDaemonWithoutPIDFile(t *testing.T) {
 	assertErrorIs(t, c.stopDaemon(), ErrDaemonNotRunning)
 }
 
-// A PID file nobody holds the lock on is stale, whatever it contains: stop
-// must never signal it. v1.1.0 sent SIGTERM to the PID (kill(-1) kills every
-// process of the user; a reused PID kills an unrelated process).
-func TestStopDaemonNeverSignalsStalePID(t *testing.T) {
-	victim := exec.Command("sleep", "30")
-	require.NoError(t, victim.Start())
-	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
-
-	for _, content := range []string{"-1", "0", "1", "garbage", strconv.Itoa(victim.Process.Pid)} {
+// An unlocked PID file with unusable content is ignored: nothing is signalled
+// and the file is left alone. v1.1.0 sent SIGTERM to it (kill(-1) kills every
+// process of the user).
+func TestStopDaemonUnlockedInvalidPID(t *testing.T) {
+	for _, content := range []string{"", "-1", "0", "1", "garbage", strconv.Itoa(os.Getpid())} {
 		c := NewCliWithConfig(CliOptions{RuntimePath: t.TempDir()})
 		require.NoError(t, os.WriteFile(c.pidFile, []byte(content), 0o640))
 
@@ -159,9 +156,213 @@ func TestStopDaemonNeverSignalsStalePID(t *testing.T) {
 
 		data, err := os.ReadFile(c.pidFile)
 		require.NoError(t, err)
-		assert.Empty(t, data, "stale PID %q must be cleared", content)
+		assert.Equal(t, content, string(data), "stop must not modify the PID file")
 	}
-	assert.NoError(t, victim.Process.Signal(syscall.Signal(0)), "unrelated process was killed")
+}
+
+// deadPID returns the PID of a process that has exited and been reaped.
+func deadPID(t *testing.T) int {
+	t.Helper()
+	p := exec.Command("true")
+	require.NoError(t, p.Run())
+	return p.Process.Pid
+}
+
+// A PID that is proven dead is stale: stop clears it, start proceeds.
+func TestStopDaemonUnlockedDeadPIDIsCleared(t *testing.T) {
+	c := NewCliWithConfig(CliOptions{RuntimePath: t.TempDir()})
+	require.NoError(t, os.WriteFile(c.pidFile, []byte(strconv.Itoa(deadPID(t))), 0o640))
+
+	assertErrorIs(t, c.stopDaemon(), ErrDaemonNotRunning)
+	data, err := os.ReadFile(c.pidFile)
+	require.NoError(t, err)
+	assert.Empty(t, data)
+
+	require.NoError(t, os.WriteFile(c.pidFile, []byte(strconv.Itoa(deadPID(t))), 0o640))
+	lock, err := c.acquireDaemonLock()
+	require.NoError(t, err)
+	lock.release()
+}
+
+// A live process in an unlocked PID file that is not this binary may still be
+// a v1.1.0 daemon or may be an unrelated process that reused the PID: stop and
+// start refuse with a clear error and touch neither the process nor the file.
+func TestUnlockedLiveUnrelatedPIDIsNeverTouched(t *testing.T) {
+	victim := exec.Command("sleep", "30")
+	require.NoError(t, victim.Start())
+	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
+	content := strconv.Itoa(victim.Process.Pid)
+
+	c := NewCliWithConfig(CliOptions{RuntimePath: t.TempDir()})
+	require.NoError(t, os.WriteFile(c.pidFile, []byte(content), 0o640))
+
+	err := c.stopDaemon()
+	assertErrorIs(t, err, ErrLegacyDaemon)
+	var legacy *LegacyDaemonError
+	require.True(t, errors.As(err, &legacy))
+	assert.Equal(t, victim.Process.Pid, legacy.PID)
+	assert.Contains(t, err.Error(), "legacy daemon pid "+content)
+	assert.Contains(t, err.Error(), "stop it with the old binary or kill it manually")
+
+	assertErrorIs(t, c.startDaemon("run", "mulai"), ErrLegacyDaemon)
+	_, err = c.acquireDaemonLock()
+	assertErrorIs(t, err, ErrLegacyDaemon)
+
+	data, err := os.ReadFile(c.pidFile)
+	require.NoError(t, err)
+	assert.Equal(t, content, string(data), "PID file must be left alone")
+	assert.NoError(t, victim.Process.Signal(syscall.Signal(0)), "unrelated process was signalled")
+}
+
+// On Linux a live process that started after the PID file was written got the
+// PID by reuse, so the original daemon is dead: the file is stale and the
+// process is not signalled. Other platforms cannot tell and refuse.
+func TestUnlockedReusedPID(t *testing.T) {
+	victim := exec.Command("sleep", "30")
+	require.NoError(t, victim.Start())
+	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
+
+	c := NewCliWithConfig(CliOptions{RuntimePath: t.TempDir()})
+	require.NoError(t, os.WriteFile(c.pidFile, []byte(strconv.Itoa(victim.Process.Pid)), 0o640))
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(c.pidFile, old, old))
+
+	err := c.stopDaemon()
+	data, _ := os.ReadFile(c.pidFile)
+	if runtime.GOOS == "linux" {
+		assertErrorIs(t, err, ErrDaemonNotRunning)
+		assert.Empty(t, data)
+	} else {
+		assertErrorIs(t, err, ErrLegacyDaemon)
+		assert.NotEmpty(t, data)
+	}
+	assert.NoError(t, victim.Process.Signal(syscall.Signal(0)), "process was signalled")
+}
+
+// startLegacyDaemon runs the test app's service in the foreground, without the
+// PID file lock, and writes its PID afterwards: what a v1.1.0 start did.
+func startLegacyDaemon(t *testing.T, c *Cli, rt string) (*exec.Cmd, <-chan struct{}) {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.Command(exe, "run")
+	cmd.Args[0] = os.Args[0]
+	cmd.Env = append(os.Environ(), testAppEnv+"=1", testAppRuntimeEnv+"="+rt)
+	require.NoError(t, cmd.Start())
+	exited := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(exited) }() // reap it like init would
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+	require.NoError(t, os.WriteFile(c.pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644))
+	waitFor(t, 5*time.Second, "legacy daemon loop", func() bool {
+		_, err := os.Stat(filepath.Join(rt, "loop"))
+		return err == nil
+	})
+	return cmd, exited
+}
+
+// Upgrade path: a daemon started by v1.1.0 does not hold the lock. start must
+// refuse (no second daemon), and stop must stop it when it is verified as this
+// binary (Linux), otherwise refuse with a clear error and leave it running.
+func TestLegacyDaemonUpgrade(t *testing.T) {
+	rt := t.TempDir()
+	c := NewCliWithConfig(CliOptions{RuntimePath: rt, StopTimeout: 10 * time.Second})
+	cmd, exited := startLegacyDaemon(t, c, rt)
+	pid := cmd.Process.Pid
+
+	_, running, err := c.daemonStatus()
+	require.NoError(t, err)
+	assert.False(t, running, "a legacy daemon holds no lock")
+
+	assertErrorIs(t, c.startDaemon("run", "mulai"), ErrLegacyDaemon, "start must refuse")
+	_, err = c.acquireDaemonLock()
+	assertErrorIs(t, err, ErrLegacyDaemon, "the daemon child must refuse too")
+
+	err = c.stopDaemon()
+	data, _ := os.ReadFile(c.pidFile)
+	if runtime.GOOS != "linux" {
+		assertErrorIs(t, err, ErrLegacyDaemon)
+		assert.Contains(t, err.Error(), "legacy daemon pid "+strconv.Itoa(pid))
+		assert.Equal(t, strconv.Itoa(pid), string(data), "PID file must be left alone")
+		select {
+		case <-exited:
+			t.Fatal("unverified legacy daemon was stopped")
+		default:
+		}
+		return
+	}
+
+	require.NoError(t, err)
+	<-exited
+	b, _ := os.ReadFile(filepath.Join(rt, "shutdown"))
+	assert.Equal(t, "1", string(b), "legacy daemon must shut down gracefully")
+	assert.Empty(t, data, "PID file is cleared once the legacy daemon is gone")
+	assertErrorIs(t, c.stopDaemon(), ErrDaemonNotRunning)
+}
+
+func TestClassifyLiveProcess(t *testing.T) {
+	written := time.Now()
+	start := written.Add(-time.Second)
+	cases := []struct {
+		name  string
+		info  procInfo
+		state pidState
+	}{
+		{"start unknown", procInfo{argv0: "/srv/app", exe: "/srv/app"}, pidUnverified},
+		{"started long after the file", procInfo{argv0: "/srv/app", exe: "/srv/app", start: written.Add(time.Hour)}, pidDead},
+		{"same executable", procInfo{argv0: "x", exe: "/srv/app", start: start}, pidLegacy},
+		{"binary replaced in place", procInfo{argv0: "./app", exe: "/srv/app", start: start}, pidLegacy},
+		{"argv0 has the binary name", procInfo{argv0: "./app", exe: "/srv/dist/app-1.1.0", start: start}, pidLegacy},
+		{"within the clock slack", procInfo{argv0: "./app", start: written.Add(time.Minute)}, pidLegacy},
+		{"other program", procInfo{argv0: "/bin/sleep", exe: "/bin/sleep", start: start}, pidUnverified},
+		{"nothing known", procInfo{start: start}, pidUnverified},
+	}
+	for _, tc := range cases {
+		state, _ := classifyLiveProcess(tc.info, written, "app", "/srv/app")
+		assert.Equal(t, tc.state, state, tc.name)
+	}
+}
+
+// Probes by start/stop hold the lock for an instant; they must not make a
+// concurrent start or status check believe a daemon is running.
+func TestBriefLockHolderIsNotADaemon(t *testing.T) {
+	c := NewCliWithConfig(CliOptions{RuntimePath: t.TempDir()})
+	holdBriefly := func() <-chan struct{} {
+		f, err := openPIDLock(c.pidFile, true)
+		require.NoError(t, err)
+		done := make(chan struct{})
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			_ = f.Close()
+			close(done)
+		}()
+		return done
+	}
+
+	done := holdBriefly()
+	locked, err := pidFileLocked(c.pidFile)
+	require.NoError(t, err)
+	assert.False(t, locked)
+	<-done
+
+	done = holdBriefly()
+	lock, err := c.acquireDaemonLock()
+	require.NoError(t, err, "a probe made the daemon fail to start")
+	lock.release()
+	<-done
+
+	// A real holder is still detected.
+	f, err := openPIDLock(c.pidFile, true)
+	require.NoError(t, err)
+	defer f.Close()
+	locked, err = pidFileLocked(c.pidFile)
+	require.NoError(t, err)
+	assert.True(t, locked)
+	_, err = c.acquireDaemonLock()
+	assertErrorIs(t, err, ErrDaemonRunning)
+	assert.Contains(t, err.Error(), "pid unknown", "no more \"pid 0\"")
 }
 
 // Even when the lock is held, a PID file with an unusable PID is refused.
@@ -199,7 +400,7 @@ func TestDaemonStatusAndAcquireWhileLocked(t *testing.T) {
 	assert.True(t, running)
 	assert.Equal(t, 4242, pid)
 
-	_, err = acquireDaemonLock(c.pidFile)
+	_, err = c.acquireDaemonLock()
 	assertErrorIs(t, err, ErrDaemonRunning)
 
 	// start refuses without spawning anything.
