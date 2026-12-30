@@ -140,12 +140,14 @@ func Listen(c *gocli.Cli) {
 The daemon writes its PID to `<RuntimePath>/<binary>.pid` and holds an exclusive lock on it while it runs:
 
 - a second `startCmd` fails with `gocli.ErrDaemonRunning` while the daemon runs;
-- `StopService(stopCmd)` sends SIGTERM only to the process holding the lock, then waits up to `CliOptions.StopTimeout` (default 30s) for it to exit. A PID file that nobody holds is stale: it is cleared and nothing is signalled (`gocli.ErrDaemonNotRunning`);
+- `StopService(stopCmd)` sends SIGTERM only to the process holding the lock, then waits up to `CliOptions.StopTimeout` (default 30s) for it to exit. With no lock holder it returns `gocli.ErrDaemonNotRunning` (see below for v1.1.0 daemons);
 - when the daemon ends the PID file is emptied, not deleted.
 
 One daemon per binary name and runtime directory. Daemon mode is available on Linux, macOS and the BSDs; elsewhere start/stop return `gocli.ErrDaemonUnsupported`.
 
-**Upgrading from v1.1.0:** daemons started by v1.1.0 do not hold the lock, so stop them with the old binary before switching.
+**Upgrading from v1.1.0:** run `stop` with the **old** binary before deploying the new one. Daemons started by v1.1.0 do not hold the lock. As a safety net the new binary never starts a second daemon next to one: if the PID file is not locked but names a live process, `start` refuses with `gocli.ErrLegacyDaemon` ("legacy daemon pid N is running without the PID file lock: stop it with the old binary or kill it manually"). `stop` only stops such a process when it is verified as this binary's daemon: on Linux, its start time must be no later than the PID file's write time, and its executable or `argv[0]` must match this binary. Otherwise, and always on macOS/BSD, `stop` returns the same error and leaves the process and the PID file alone. The PID file is named after the binary name used to invoke it, so a new version invoked under another name (for example a versioned symlink) does not see the old daemon at all; stop it with the old binary.
+
+A PID file nobody holds the lock on is only cleared when its PID is proven dead. That means the process is gone, or on Linux it started after the file was written, so the PID was reused.
 
 ## API Reference
 

@@ -12,12 +12,16 @@ stays source compatible; the behaviour changes are listed below.
   arguments. The daemon is now started with all arguments except the start command, and with the
   service command last, so it always runs the service command.
 - **Stop never signals the wrong process.** The daemon holds an exclusive lock on its PID file
-  while it runs. Stop only signals the process that holds the lock; a PID file nobody holds
-  (daemon crashed, PID reused by another process) is treated as stale and cleared without
-  signalling anything. PIDs `<= 1`, non-numeric content and the caller's own PID are rejected, so
+  while it runs. Stop only signals the process that holds the lock. A PID file nobody holds is
+  cleared only when its PID is proven dead (process gone, or on Linux started after the file was
+  written, i.e. the PID was reused); a live process in it is never signalled unless it is verified
+  as a v1.1.0 daemon of this binary (see Upgrading). PIDs `<= 1`, non-numeric content and the caller's own PID are rejected, so
   a corrupted file can no longer turn into `kill(-1)` or `kill(0)`.
-- **No duplicate or orphan daemons.** Start refuses to run while a daemon holds the lock, and the
-  daemon itself re-checks under the lock, so two concurrent starts cannot both succeed. The daemon
+- **No duplicate or orphan daemons.** Start refuses to run while a daemon holds the lock, or while
+  the PID file names a live process without a lock (a v1.1.0 daemon), and the daemon itself
+  re-checks under the lock, so two concurrent starts cannot both succeed. The short lock probes
+  made by start/stop no longer make a concurrent start fail with "already running (pid 0)"; an
+  unreadable PID is reported as "pid unknown". The daemon
   writes its own PID file and reports readiness to the start command through a pipe; if it cannot
   (for example the PID file cannot be written) start reports the error and nothing is left
   running. Stop now waits for the daemon to exit (`CliOptions.StopTimeout`, default 30s) instead
@@ -67,7 +71,7 @@ stays source compatible; the behaviour changes are listed below.
 - `Cli.TryLoadConfig() error`, `Cli.ReloadConfig() error`, `Cli.Close() error`.
 - `CliOptions.StopTimeout`, `DefaultStopTimeout`, `MinTimeLoop`.
 - `ErrCommandNotFound`, `CommandNotFoundError`, `ErrDaemonRunning`, `ErrDaemonNotRunning`,
-  `ErrDaemonUnsupported`.
+  `ErrDaemonUnsupported`, `ErrLegacyDaemon`, `LegacyDaemonError`.
 
 ### Deprecated
 
@@ -88,9 +92,17 @@ stays source compatible; the behaviour changes are listed below.
 
 ### Upgrading
 
-- Stop daemons started by v1.1.0 with the v1.1.0 binary before deploying v1.2.0: they do not hold
-  the PID file lock, so the new stop command treats their PID file as stale and will not signal
-  them.
+- **Run `stop` with the old (v1.1.0) binary before deploying v1.2.0.** v1.1.0 daemons do not hold
+  the PID file lock. If one is still running, v1.2.0 `start` refuses with `*LegacyDaemonError`
+  ("legacy daemon pid N is running without the PID file lock: stop it with the old binary or kill
+  it manually") instead of starting a second daemon. v1.2.0 `stop` stops it only when it is
+  verified as this binary's daemon. On Linux that means its start time is no later than the PID
+  file's mtime (plus 5 minutes of clock slack), and its `/proc/<pid>/exe` or `argv[0]` matches this
+  binary. Otherwise, and always on macOS/BSD, `stop` returns the same error and leaves the process
+  and the PID file untouched.
+- The PID file is named after the binary name used to invoke it. A new version invoked under a
+  different name (for example `app-1.2.0` instead of `app-1.1.0`) uses a different PID file and
+  cannot see the old daemon; stop that one with the old binary.
 - Programs that want a non-zero exit code for an unknown command should `os.Exit(1)` when `Run`
   returns an error.
 - Still uses go-config v0.0.5. Its `Reload` clears the values before re-reading; go-cli validates

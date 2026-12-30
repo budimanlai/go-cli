@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -45,6 +46,27 @@ func openPIDLock(path string, create bool) (*os.File, error) {
 	return f, nil
 }
 
+// Lock attempts retry for a while before concluding that a daemon holds the
+// lock: the probes made by start/stop hold it only for an instant, a daemon
+// holds it for its whole life. Without the retry a probe could make a
+// concurrent start fail with "already running".
+var (
+	lockProbeWait   = 200 * time.Millisecond
+	lockAcquireWait = 500 * time.Millisecond
+)
+
+// openPIDLockWait is openPIDLock, retrying while the lock is held for up to wait.
+func openPIDLockWait(path string, create bool, wait time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		f, err := openPIDLock(path, create)
+		if !errors.Is(err, errLocked) || time.Now().After(deadline) {
+			return f, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // readLockedPID reads the PID written by the daemon that holds the lock. The
 // daemon writes it right after taking the lock, so an empty file is retried
 // briefly.
@@ -70,7 +92,7 @@ func readLockedPID(path string) (int, error) {
 
 // pidFileLocked reports whether a daemon currently holds the PID file lock.
 func pidFileLocked(path string) (bool, error) {
-	f, err := openPIDLock(path, false)
+	f, err := openPIDLockWait(path, false, lockProbeWait)
 	switch {
 	case err == nil:
 		_ = f.Close()
@@ -94,18 +116,68 @@ func (c *Cli) daemonStatus() (int, bool, error) {
 	return pid, true, nil
 }
 
+// binaryName is the name the PID file is derived from.
+func (c *Cli) binaryName() string {
+	return strings.TrimSuffix(filepath.Base(c.pidFile), ".pid")
+}
+
+// inspectUnlockedPID classifies the PID stored in a PID file that no daemon
+// holds the lock on. Such a file is either stale or was written by go-cli
+// v1.1.0, whose daemons never lock it.
+func (c *Cli) inspectUnlockedPID() (int, pidState, string) {
+	data, err := os.ReadFile(c.pidFile)
+	if err != nil {
+		return 0, pidNone, ""
+	}
+	pid, err := parsePID(data)
+	if err != nil {
+		return 0, pidNone, ""
+	}
+	st, err := os.Stat(c.pidFile)
+	if err != nil {
+		return pid, pidUnverified, err.Error()
+	}
+	if !processAlive(pid) {
+		return pid, pidDead, ""
+	}
+	info, err := readProcInfo(pid)
+	if err != nil {
+		return pid, pidUnverified, err.Error()
+	}
+	self, err := os.Executable()
+	if err == nil {
+		if resolved, err := filepath.EvalSymlinks(self); err == nil {
+			self = resolved
+		}
+	}
+	state, reason := classifyLiveProcess(info, st.ModTime(), c.binaryName(), self)
+	if state == pidLegacy || state == pidUnverified {
+		// The process may have exited while it was inspected.
+		if !processAlive(pid) {
+			return pid, pidDead, ""
+		}
+	}
+	return pid, state, reason
+}
+
 // pidLock is the PID file lock held by the daemon for its whole life.
 type pidLock struct{ f *os.File }
 
-// acquireDaemonLock locks the PID file and writes the current PID into it.
-func acquireDaemonLock(path string) (*pidLock, error) {
-	f, err := openPIDLock(path, true)
+// acquireDaemonLock locks the PID file and writes the current PID into it. It
+// refuses when another daemon holds the lock, or when the file names a live
+// process that may be a lock-less (v1.1.0) daemon.
+func (c *Cli) acquireDaemonLock() (*pidLock, error) {
+	f, err := openPIDLockWait(c.pidFile, true, lockAcquireWait)
 	if errors.Is(err, errLocked) {
-		pid, _ := readLockedPID(path)
-		return nil, fmt.Errorf("%w (pid %d)", ErrDaemonRunning, pid)
+		pid, _ := readLockedPID(c.pidFile)
+		return nil, fmt.Errorf("%w (%s)", ErrDaemonRunning, pidText(pid))
 	}
 	if err != nil {
 		return nil, err
+	}
+	if pid, state, reason := c.inspectUnlockedPID(); state == pidLegacy || state == pidUnverified {
+		_ = f.Close()
+		return nil, &LegacyDaemonError{PID: pid, Reason: reason}
 	}
 	err = f.Truncate(0)
 	if err == nil {
@@ -171,14 +243,17 @@ func (c *Cli) runDaemonChild(fdStr string, handler CliHandler) {
 		return
 	}
 
-	lock, err := acquireDaemonLock(c.pidFile)
+	lock, err := c.acquireDaemonLock()
 	if err != nil {
 		c.cmdErr = err
-		var pid int
-		if errors.Is(err, ErrDaemonRunning) {
-			pid, _ = readLockedPID(c.pidFile)
+		var legacy *LegacyDaemonError
+		switch {
+		case errors.As(err, &legacy):
+			report("legacy " + strconv.Itoa(legacy.PID) + " " + legacy.Reason)
+		case errors.Is(err, ErrDaemonRunning):
+			pid, _ := readLockedPID(c.pidFile)
 			report("running " + strconv.Itoa(pid))
-		} else {
+		default:
 			report("error: " + err.Error())
 		}
 		return
@@ -205,7 +280,13 @@ func (c *Cli) startDaemon(command, startCmd string) error {
 	if pid, running, err := c.daemonStatus(); err != nil {
 		return err
 	} else if running {
-		return fmt.Errorf("%w (pid %d)", ErrDaemonRunning, pid)
+		return fmt.Errorf("%w (%s)", ErrDaemonRunning, pidText(pid))
+	}
+	switch pid, state, reason := c.inspectUnlockedPID(); state {
+	case pidLegacy:
+		return &LegacyDaemonError{PID: pid, Reason: "verified as this binary: run the stop command first"}
+	case pidUnverified:
+		return &LegacyDaemonError{PID: pid, Reason: reason}
 	}
 
 	exe, err := os.Executable()
@@ -256,7 +337,17 @@ func (c *Cli) startDaemon(command, startCmd string) error {
 			return nil
 		case strings.HasPrefix(msg, "running "):
 			_ = cmd.Wait()
-			return fmt.Errorf("%w (pid %s)", ErrDaemonRunning, strings.TrimPrefix(msg, "running "))
+			pid, _ := strconv.Atoi(strings.TrimPrefix(msg, "running "))
+			return fmt.Errorf("%w (%s)", ErrDaemonRunning, pidText(pid))
+		case strings.HasPrefix(msg, "legacy "):
+			_ = cmd.Wait()
+			fields := strings.SplitN(strings.TrimPrefix(msg, "legacy "), " ", 2)
+			legacy := &LegacyDaemonError{}
+			legacy.PID, _ = strconv.Atoi(fields[0])
+			if len(fields) == 2 {
+				legacy.Reason = fields[1]
+			}
+			return legacy
 		case msg == "":
 			_ = cmd.Wait()
 			return fmt.Errorf("daemon exited before it was ready, see %s", c.logFile)
@@ -272,18 +363,17 @@ func (c *Cli) startDaemon(command, startCmd string) error {
 }
 
 // stopDaemon sends SIGTERM to the daemon holding the PID file lock and waits
-// for it to exit.
+// for it to exit. When nobody holds the lock it stops a lock-less (v1.1.0)
+// daemon only if the process is verified as this binary's daemon.
 func (c *Cli) stopDaemon() error {
-	f, err := openPIDLock(c.pidFile, false)
+	f, err := openPIDLockWait(c.pidFile, false, lockProbeWait)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return ErrDaemonNotRunning
 	case err == nil:
-		// No live daemon holds the lock: any PID in the file is stale and may
-		// now belong to an unrelated process, so never signal it.
-		_ = f.Truncate(0)
-		_ = f.Close()
-		return ErrDaemonNotRunning
+		// We hold the lock now, so no start can race with us.
+		defer f.Close()
+		return c.stopUnlocked(f)
 	case !errors.Is(err, errLocked):
 		return fmt.Errorf("failed to check PID file: %w", err)
 	}
@@ -317,4 +407,36 @@ func (c *Cli) stopDaemon() error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// stopUnlocked handles a PID file nobody held the lock on; f is that file,
+// locked by the caller. The file is only emptied once its PID is known dead.
+func (c *Cli) stopUnlocked(f *os.File) error {
+	pid, state, reason := c.inspectUnlockedPID()
+	switch state {
+	case pidNone:
+		return ErrDaemonNotRunning
+	case pidDead:
+		_ = f.Truncate(0)
+		return ErrDaemonNotRunning
+	case pidUnverified:
+		return &LegacyDaemonError{PID: pid, Reason: reason}
+	}
+
+	// A daemon started by go-cli v1.1.0, verified as this binary.
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		return fmt.Errorf("failed to stop process %d: %w", pid, err)
+	}
+	fmt.Printf("Stopping legacy daemon (pid %d, PID file not locked)...\n", pid)
+
+	deadline := time.Now().Add(c.stopTimeout)
+	for processAlive(pid) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("legacy daemon (pid %d) is still running %s after SIGTERM", pid, c.stopTimeout)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = f.Truncate(0)
+	fmt.Println("Daemon stopped.")
+	return nil
 }
