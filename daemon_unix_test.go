@@ -189,6 +189,7 @@ func TestStopDaemonUnlockedDeadPIDIsCleared(t *testing.T) {
 // start refuse with a clear error and touch neither the process nor the file.
 func TestUnlockedLiveUnrelatedPIDIsNeverTouched(t *testing.T) {
 	victim := exec.Command("sleep", "30")
+	victim.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // looks like a daemon
 	require.NoError(t, victim.Start())
 	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
 	content := strconv.Itoa(victim.Process.Pid)
@@ -219,6 +220,7 @@ func TestUnlockedLiveUnrelatedPIDIsNeverTouched(t *testing.T) {
 // process is not signalled. Other platforms cannot tell and refuse.
 func TestUnlockedReusedPID(t *testing.T) {
 	victim := exec.Command("sleep", "30")
+	victim.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // looks like a daemon
 	require.NoError(t, victim.Start())
 	t.Cleanup(func() { _ = victim.Process.Kill(); _ = victim.Wait() })
 
@@ -239,14 +241,16 @@ func TestUnlockedReusedPID(t *testing.T) {
 	assert.NoError(t, victim.Process.Signal(syscall.Signal(0)), "process was signalled")
 }
 
-// startLegacyDaemon runs the test app's service in the foreground, without the
-// PID file lock, and writes its PID afterwards: what a v1.1.0 start did.
-func startLegacyDaemon(t *testing.T, c *Cli, rt string) (*exec.Cmd, <-chan struct{}) {
+// startLegacyDaemon runs the test app's service in its own session, without
+// the PID file lock, and writes its PID afterwards: what a v1.1.0 start did.
+// With setsid false it is a foreground `run` (as under supervisor) instead.
+func startLegacyDaemon(t *testing.T, c *Cli, rt string, setsid bool) (*exec.Cmd, <-chan struct{}) {
 	t.Helper()
 	exe, err := os.Executable()
 	require.NoError(t, err)
 	cmd := exec.Command(exe, "run")
 	cmd.Args[0] = os.Args[0]
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: setsid}
 	cmd.Env = append(os.Environ(), testAppEnv+"=1", testAppRuntimeEnv+"="+rt)
 	require.NoError(t, cmd.Start())
 	exited := make(chan struct{})
@@ -269,7 +273,7 @@ func startLegacyDaemon(t *testing.T, c *Cli, rt string) (*exec.Cmd, <-chan struc
 func TestLegacyDaemonUpgrade(t *testing.T) {
 	rt := t.TempDir()
 	c := NewCliWithConfig(CliOptions{RuntimePath: rt, StopTimeout: 10 * time.Second})
-	cmd, exited := startLegacyDaemon(t, c, rt)
+	cmd, exited := startLegacyDaemon(t, c, rt, true)
 	pid := cmd.Process.Pid
 
 	_, running, err := c.daemonStatus()
@@ -305,24 +309,66 @@ func TestLegacyDaemonUpgrade(t *testing.T) {
 func TestClassifyLiveProcess(t *testing.T) {
 	written := time.Now()
 	start := written.Add(-time.Second)
+	// leader builds the info of a session leader (what every daemon is).
+	leader := func(argv0, exe string, start time.Time) procInfo {
+		return procInfo{pid: 100, sid: 100, argv0: argv0, exe: exe, start: start}
+	}
 	cases := []struct {
 		name  string
 		info  procInfo
 		state pidState
 	}{
-		{"start unknown", procInfo{argv0: "/srv/app", exe: "/srv/app"}, pidUnverified},
-		{"started long after the file", procInfo{argv0: "/srv/app", exe: "/srv/app", start: written.Add(time.Hour)}, pidDead},
-		{"same executable", procInfo{argv0: "x", exe: "/srv/app", start: start}, pidLegacy},
-		{"binary replaced in place", procInfo{argv0: "./app", exe: "/srv/app", start: start}, pidLegacy},
-		{"argv0 has the binary name", procInfo{argv0: "./app", exe: "/srv/dist/app-1.1.0", start: start}, pidLegacy},
-		{"within the clock slack", procInfo{argv0: "./app", start: written.Add(time.Minute)}, pidLegacy},
-		{"other program", procInfo{argv0: "/bin/sleep", exe: "/bin/sleep", start: start}, pidUnverified},
-		{"nothing known", procInfo{start: start}, pidUnverified},
+		{"start unknown", procInfo{pid: 100, sid: 100, argv0: "/srv/app", exe: "/srv/app"}, pidUnverified},
+		{"session unknown", procInfo{pid: 100, argv0: "/srv/app", exe: "/srv/app", start: start}, pidUnverified},
+		{"started long after the file", leader("/srv/app", "/srv/app", written.Add(time.Hour)), pidDead},
+		{"same executable", leader("x", "/srv/app", start), pidLegacy},
+		{"binary replaced in place", leader("./app", "/srv/app", start), pidLegacy},
+		{"argv0 has the binary name", leader("./app", "/srv/dist/app-1.1.0", start), pidLegacy},
+		{"within the clock slack", leader("./app", "", written.Add(time.Minute)), pidLegacy},
+		{"other program", leader("/bin/sleep", "/bin/sleep", start), pidUnverified},
+		{"nothing known", leader("", "", start), pidUnverified},
+		// Same binary run in the foreground (supervisor does not setsid):
+		// not a daemon, so the PID was reused and must not be signalled.
+		{"foreground run of the same binary", procInfo{pid: 100, sid: 42, argv0: "./app", exe: "/srv/app", start: start}, pidDead},
 	}
 	for _, tc := range cases {
 		state, _ := classifyLiveProcess(tc.info, written, "app", "/srv/app")
 		assert.Equal(t, tc.state, state, tc.name)
 	}
+}
+
+// A foreground `run` of the same binary (supervisor starts it without setsid)
+// whose PID happens to be the one in a stale, unlocked PID file must never be
+// signalled. On Linux it is recognised as a PID reuse (not a session leader),
+// so the file is stale; other platforms cannot tell and refuse.
+func TestForegroundRunWithStalePIDIsNotSignalled(t *testing.T) {
+	rt := t.TempDir()
+	c := NewCliWithConfig(CliOptions{RuntimePath: rt, StopTimeout: 5 * time.Second})
+	cmd, exited := startLegacyDaemon(t, c, rt, false)
+	pid := strconv.Itoa(cmd.Process.Pid)
+
+	err := c.stopDaemon()
+	data, _ := os.ReadFile(c.pidFile)
+	if runtime.GOOS == "linux" {
+		assertErrorIs(t, err, ErrDaemonNotRunning)
+		assert.Empty(t, data, "stale PID file is cleared")
+
+		require.NoError(t, os.WriteFile(c.pidFile, []byte(pid), 0o644))
+		lock, err := c.acquireDaemonLock()
+		require.NoError(t, err, "a foreground run must not block start")
+		lock.release()
+	} else {
+		assertErrorIs(t, err, ErrLegacyDaemon)
+		assert.Equal(t, pid, string(data))
+	}
+
+	select {
+	case <-exited:
+		t.Fatal("the foreground process was stopped")
+	case <-time.After(300 * time.Millisecond):
+	}
+	_, statErr := os.Stat(filepath.Join(rt, "shutdown"))
+	assert.True(t, os.IsNotExist(statErr), "the foreground process received SIGTERM")
 }
 
 // Probes by start/stop hold the lock for an instant; they must not make a

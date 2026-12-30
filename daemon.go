@@ -52,6 +52,8 @@ const legacyStartSlack = 5 * time.Minute
 
 // procInfo describes a live process.
 type procInfo struct {
+	pid   int
+	sid   int       // session ID, 0 when unknown
 	argv0 string    // argv[0], empty when unknown
 	exe   string    // executable path, empty when unknown
 	start time.Time // start time, zero when unknown
@@ -69,13 +71,30 @@ const (
 
 // classifyLiveProcess decides whether a live process with the PID from an
 // unlocked PID file (written at `written`) is the daemon that file was
-// written for. A process that started after the file was written got the PID
-// by reuse, so the original process is dead. Otherwise it is accepted as a
-// lock-less daemon of this binary when its executable is ours or its argv[0]
-// has the binary name the PID file is named after.
+// written for.
+//
+// Every process ever recorded in a PID file (by the v1.1.0 start command or
+// by a later daemon) called setsid, so it is a session leader (sid == pid)
+// for its whole life. A process that is not a session leader, or that started
+// after the file was written, got the PID by reuse, so the original daemon is
+// dead; this is what keeps a foreground `run` of the same binary (for example
+// under supervisor, which does not call setsid) from being signalled. A
+// session leader that started in time is accepted as a lock-less daemon of
+// this binary when its executable is ours or its argv[0] has the binary name
+// the PID file is named after.
+//
+// The parent PID is deliberately not checked: an orphaned daemon is adopted
+// by the nearest subreaper (systemd --user, a container init, ...), not
+// always by PID 1, so ppid == 1 would reject real v1.1.0 daemons.
 func classifyLiveProcess(info procInfo, written time.Time, binaryName, selfExe string) (pidState, string) {
 	if info.start.IsZero() {
 		return pidUnverified, "cannot read the process start time on this platform"
+	}
+	if info.sid == 0 {
+		return pidUnverified, "cannot read the process session on this platform"
+	}
+	if info.sid != info.pid {
+		return pidDead, "PID reused by a process that is not a session leader (not a daemon)"
 	}
 	if info.start.After(written.Add(legacyStartSlack)) {
 		return pidDead, "PID reused by a process started after the PID file was written"

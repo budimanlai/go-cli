@@ -96,10 +96,22 @@ stays source compatible; the behaviour changes are listed below.
   the PID file lock. If one is still running, v1.2.0 `start` refuses with `*LegacyDaemonError`
   ("legacy daemon pid N is running without the PID file lock: stop it with the old binary or kill
   it manually") instead of starting a second daemon. v1.2.0 `stop` stops it only when it is
-  verified as this binary's daemon. On Linux that means its start time is no later than the PID
-  file's mtime (plus 5 minutes of clock slack), and its `/proc/<pid>/exe` or `argv[0]` matches this
-  binary. Otherwise, and always on macOS/BSD, `stop` returns the same error and leaves the process
+  verified as this binary's daemon. On Linux three checks must pass. It must be a session leader
+  (`sid == pid` in `/proc/<pid>/stat`, because v1.1.0 called `setsid`). Its start time must be no
+  later than the PID file's mtime (plus 5 minutes of clock slack). Its `/proc/<pid>/exe` or
+  `argv[0]` must match this binary. Otherwise `stop` returns the same error and leaves the process
   and the PID file untouched.
+- A foreground `run` of the same binary (for example under supervisor, which does not call
+  `setsid`) is never signalled, even if its PID matches a stale PID file. It is not a session
+  leader, so the PID counts as reused. The parent PID is not used as a check because orphaned
+  daemons are adopted by subreapers (`systemd --user`, container inits), not always by PID 1.
+  Under a manager that does call `setsid` (systemd services) only the start-time check protects a
+  foreground `run`.
+- macOS/BSD: the session and start time of another process are not read, so a live process in an
+  unlocked PID file is never verified. `start`/`stop` always refuse with `*LegacyDaemonError`,
+  even for a real v1.1.0 daemon or for a PID reused after a daemon was killed with SIGKILL. Stop it
+  with the old binary, kill it manually, or remove the checked PID file. Zombies count as alive
+  there.
 - The PID file is named after the binary name used to invoke it. A new version invoked under a
   different name (for example `app-1.2.0` instead of `app-1.1.0`) uses a different PID file and
   cannot see the old daemon; stop that one with the old binary.
