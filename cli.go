@@ -1,14 +1,13 @@
 package gocli
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
-	"os/signal"
 	"path/filepath"
-	"strconv"
 	"sync"
-	"syscall"
+	"sync/atomic"
 	"time"
 
 	goargs "github.com/Volta-Global/go-args"
@@ -18,29 +17,69 @@ import (
 type CliHandler = func(c *Cli)
 
 type Cli struct {
+	// IsShutdown is true once RunLoop has stopped its loop and is about to call
+	// OnShutdown.
+	//
+	// Deprecated: RunLoop only reads and writes this field from its own goroutine
+	// (the one that calls OnLoop and OnShutdown), so it is only safe to use from
+	// inside OnLoop/OnShutdown or after RunLoop returns. Setting it to true from
+	// inside OnLoop still stops the loop. Use IsShuttingDown and Shutdown, which
+	// are safe from any goroutine.
 	IsShutdown bool
 
-	Args        *goargs.Args
-	Config      *goconfig.Config
+	Args   *goargs.Args
+	Config *goconfig.Config
+
 	handler     map[string]CliHandler
 	runtimePath string
 	configFile  []string
 	appName     string
 	version     string
-	wg          sync.WaitGroup // WaitGroup for task synchronization
-	mutex       sync.Mutex     // Mutex for shutdown status
-	pidFile     string         // File to store PID
+	pidFile     string        // file holding the daemon PID (locked by the daemon while it runs)
+	logFile     string        // file receiving the daemon stdout/stderr
+	stopTimeout time.Duration // how long the stop command waits for the daemon to exit
+
+	shutdown  atomic.Bool // set by Shutdown / a termination signal
+	runMu     sync.Mutex  // guards cancelRun
+	cancelRun func()      // cancels the RunLoop in progress, nil when none
+	configMu  sync.Mutex  // serialises LoadConfig/ReloadConfig
+	loaded    atomic.Bool // true once c.Config has been opened by the Cli
+	cmdErr    error       // error reported by a built-in command (start/stop), returned by Run
+	daemon    bool        // true inside a process started by the start command
+	logOut    io.Writer   // destination of Log, os.Stdout when nil
 }
 
 type CliRunLoop struct {
 	OnLoop     func()
 	OnShutdown func()
-	TimeLoop   time.Duration
+	// TimeLoop is the interval between two OnLoop calls. Values below
+	// MinTimeLoop (2 seconds) are raised to MinTimeLoop.
+	TimeLoop time.Duration
 }
 
 const (
 	YYYYMMDDHHMMSS string = "2006-01-02 15:04:05"
+
+	// DefaultStopTimeout is how long the stop command waits for the daemon to
+	// exit when CliOptions.StopTimeout is not set.
+	DefaultStopTimeout = 30 * time.Second
 )
+
+// ErrCommandNotFound is wrapped by the error Run returns when the requested
+// command is not registered.
+var ErrCommandNotFound = errors.New("command not found")
+
+// CommandNotFoundError is returned by Run when the requested command is not
+// registered. errors.Is(err, ErrCommandNotFound) reports true for it.
+type CommandNotFoundError struct {
+	Command string
+}
+
+func (e *CommandNotFoundError) Error() string {
+	return fmt.Sprintf("Command '%s' not found", e.Command)
+}
+
+func (e *CommandNotFoundError) Unwrap() error { return ErrCommandNotFound }
 
 // NewCli creates a new instance of Cli with default options.
 func NewCli() *Cli {
@@ -63,13 +102,7 @@ func NewCliWithConfig(config CliOptions) *Cli {
 	c.configFile = config.ConfigFile
 
 	if config.AutoLoadConfig {
-		if len(c.configFile) != 0 {
-			e := c.Config.Open(config.ConfigFile...)
-
-			if e != nil {
-				panic(e)
-			}
-		}
+		c.LoadConfig()
 	}
 
 	c.Args = &goargs.Args{}
@@ -80,9 +113,15 @@ func NewCliWithConfig(config CliOptions) *Cli {
 	}
 	c.runtimePath = config.RuntimePath
 
-	// Get the binary file name
+	// The daemon files are named after the binary as it was invoked.
 	binaryName := filepath.Base(os.Args[0])
-	c.pidFile = config.RuntimePath + binaryName + ".pid"
+	c.pidFile = filepath.Join(config.RuntimePath, binaryName+".pid")
+	c.logFile = filepath.Join(config.RuntimePath, binaryName+".log")
+
+	c.stopTimeout = config.StopTimeout
+	if c.stopTimeout <= 0 {
+		c.stopTimeout = DefaultStopTimeout
+	}
 
 	c.handler = map[string]CliHandler{}
 	c.addDefaultCommand()
@@ -91,14 +130,67 @@ func NewCliWithConfig(config CliOptions) *Cli {
 }
 
 // LoadConfig loads the configuration files specified in the Cli instance.
+// It panics when a file cannot be read; use TryLoadConfig to get the error.
 func (c *Cli) LoadConfig() {
-	if len(c.configFile) != 0 {
-		e := c.Config.Open(c.configFile...)
-
-		if e != nil {
-			panic(e)
-		}
+	if e := c.TryLoadConfig(); e != nil {
+		panic(e)
 	}
+}
+
+// TryLoadConfig loads the configuration files specified in the Cli instance and
+// returns the error instead of panicking. It does nothing when no config file
+// was configured.
+func (c *Cli) TryLoadConfig() error {
+	if len(c.configFile) == 0 {
+		return nil
+	}
+
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+
+	if e := c.Config.Open(c.configFile...); e != nil {
+		return e
+	}
+	c.loaded.Store(true)
+
+	return nil
+}
+
+// ReloadConfig re-reads the configuration files into c.Config. The files are
+// validated first, so a file that fails to parse leaves the current values in
+// place. c.Config keeps pointing to the same *goconfig.Config, so callers can
+// keep reading it while a reload happens. RunLoop calls this on SIGHUP.
+func (c *Cli) ReloadConfig() error {
+	if len(c.configFile) == 0 {
+		return errors.New("no config file configured")
+	}
+
+	c.configMu.Lock()
+	defer c.configMu.Unlock()
+
+	if !c.loaded.Load() {
+		if e := c.Config.Open(c.configFile...); e != nil {
+			return e
+		}
+		c.loaded.Store(true)
+		return nil
+	}
+
+	// Validate with a throw-away instance; Close releases the file watcher
+	// that Open starts.
+	tmp := &goconfig.Config{}
+	e := tmp.Open(c.configFile...)
+	_ = tmp.Close()
+	if e != nil {
+		return e
+	}
+
+	return c.Config.Reload()
+}
+
+// Close releases the resources held by c.Config (its file watcher).
+func (c *Cli) Close() error {
+	return c.Config.Close()
 }
 
 // RuntimePath returns the runtime path of the Cli instance.
@@ -131,231 +223,39 @@ func (c *Cli) AddCommand(command string, handler CliHandler) {
 	c.handler[command] = handler
 }
 
-// Log logs a message with a timestamp.
+var logMu sync.Mutex
+
+// Log logs a message with a timestamp. Each call writes one complete line, so
+// lines from concurrent callers do not interleave.
 //
 // Parameters:
 // - a: The message to log.
 func (c *Cli) Log(a ...interface{}) {
-	now := time.Now()
-	date := now.Format(YYYYMMDDHHMMSS)
-	fmt.Print("[" + date + "] ")
-	fmt.Println(a...)
-}
+	line := "[" + time.Now().Format(YYYYMMDDHHMMSS) + "] " + fmt.Sprintln(a...)
 
-// listenSignal listens for system signals and handles them accordingly.
-//
-// Parameters:
-// - handler: A CliRunLoop struct containing the OnLoop and OnShutdown functions and the TimeLoop duration.
-func (c *Cli) listenSignal(handler CliRunLoop) {
-	// Channel to capture system signals
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP) // Add SIGHUP for reload
-
-	// Goroutine to handle signals
-	go func() {
-		for sig := range sigs {
-			switch sig {
-			case syscall.SIGHUP: // Reload configuration
-				c.Log("Configuration reload signal received.")
-				go func() {
-					c.Log("Reloading configuration...")
-					tempConfig := &goconfig.Config{}
-					err := tempConfig.Open(c.configFile...)
-					if err != nil {
-						c.Log("Failed to load configuration:", err)
-						return
-					}
-
-					c.mutex.Lock()
-					c.Config = tempConfig
-					c.mutex.Unlock()
-					c.Log("Configuration successfully reloaded.")
-				}()
-
-			case syscall.SIGINT, syscall.SIGTERM: // Shutdown
-				// Mark shutdown
-				c.mutex.Lock()
-				c.IsShutdown = true
-				c.mutex.Unlock()
-
-				// Execute OnShutdown handler if present
-				if handler.OnShutdown != nil {
-					c.wg.Add(1)
-
-					// Execute handler in a separate goroutine
-					go func() {
-						defer c.wg.Done()
-						defer func() {
-							if r := recover(); r != nil {
-								c.Log("Panic detected in OnShutdown:", r)
-							}
-						}()
-						c.Log("Start shutdown...")
-						handler.OnShutdown()
-						c.Log("Shutdown done...")
-					}()
-				}
-
-				c.wg.Wait()
-				signal.Stop(sigs) // Stop receiving signals
-
-				os.Exit(0) // Exit after all tasks are completed
-			}
-		}
-	}()
-}
-
-// RunLoop starts the main loop for the CLI application.
-// It listens for system signals and executes the provided handler functions.
-//
-// Parameters:
-// - handler: A CliRunLoop struct containing the OnLoop and OnShutdown functions and the TimeLoop duration.
-//
-// The loop will execute the OnLoop function at intervals specified by TimeLoop.
-// If a SIGINT or SIGTERM signal is received, the OnShutdown function will be executed and the application will exit.
-// If a SIGHUP signal is received, the configuration will be reloaded.
-func (c *Cli) RunLoop(handler CliRunLoop) {
-	c.listenSignal(handler)
-
-	if handler.TimeLoop < 2 {
-		handler.TimeLoop = 2 * time.Second // Default minimum 2 seconds
+	w := c.logOut
+	if w == nil {
+		w = os.Stdout
 	}
-	ticker := time.NewTicker(handler.TimeLoop)
-	defer ticker.Stop() // Ensure ticker stops on exit
 
-	// Main loop to run tasks
-	c.IsShutdown = false
-	if handler.OnLoop != nil {
-		for range ticker.C { // Using for range
-			c.mutex.Lock()
-			if c.IsShutdown {
-				c.mutex.Unlock()
-				c.Log("Waiting shutdown")
-				c.wg.Wait()
-				return
-			}
-			c.mutex.Unlock()
-
-			c.wg.Add(1) // Task synchronization
-			// Run synchronously to avoid goroutine accumulation
-			func() {
-				defer c.wg.Done() // Ensure Done is called even if OnLoop panics
-				handler.OnLoop()  // Process task (blocking)
-			}()
-		}
-	}
+	logMu.Lock()
+	defer logMu.Unlock()
+	_, _ = io.WriteString(w, line)
 }
 
 // Run executes the command specified in the CLI arguments.
 //
-// Returns an error if the command is not found.
+// It returns a *CommandNotFoundError (errors.Is(err, ErrCommandNotFound)) when
+// the command is not registered, and the error of the built-in start/stop
+// commands when they fail.
 func (c *Cli) Run() error {
-	if h, exists := c.handler[c.Args.Command]; exists {
-		h(c)
-	} else {
-		fmt.Printf("Command '%s' not found\n", c.Args.Command)
+	h, exists := c.handler[c.Args.Command]
+	if !exists || h == nil {
+		return &CommandNotFoundError{Command: c.Args.Command}
 	}
 
-	return nil
-}
+	c.cmdErr = nil
+	h(c)
 
-// StartService adds a command to start a service and a command to start the service as a daemon.
-//
-// Parameters:
-// - command: The command to start the service.
-// - startCmd: The command to start the service as a daemon.
-// - handler: The function to handle the service command.
-func (c *Cli) StartService(command string, startCmd string, handler CliHandler) {
-	c.AddCommand(command, handler)
-	c.AddCommand(startCmd, func(c *Cli) {
-		c.startDaemon(command)
-	})
-
-}
-
-// startDaemon starts the specified command as a daemon process.
-//
-// Parameters:
-// - command: The command to start as a daemon.
-func (c *Cli) startDaemon(command string) {
-	// Get the binary file name
-	binaryName := filepath.Base(os.Args[0])
-	logFileName := c.runtimePath + binaryName + ".log"
-
-	// Ensure runtimePath exists
-	if err := os.MkdirAll(c.runtimePath, 0755); err != nil {
-		fmt.Println("Failed to create runtime directory:", err)
-		return
-	}
-
-	logFile, err := os.OpenFile(logFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		fmt.Println("Failed to open log file:", err)
-		return
-	}
-	defer logFile.Close()
-
-	// Include additional arguments
-	args := append([]string{command}, c.Args.GetRawArgs()[1:]...)
-
-	cmd := exec.Command(os.Args[0], args...)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // Detach the process
-	err = cmd.Start()
-	if err != nil {
-		fmt.Println("Failed to start daemon:", err)
-		return
-	}
-	// Write PID file after ensuring runtimePath exists
-	err = os.WriteFile(c.pidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0644)
-	if err != nil {
-		fmt.Println("Failed to write PID file:", err)
-		return
-	}
-	os.Exit(0)
-}
-
-// StopService adds a command to stop a running daemon service.
-//
-// Parameters:
-// - stopCmd: The command to stop the daemon service.
-func (c *Cli) StopService(stopCmd string) {
-	c.AddCommand(stopCmd, func(c *Cli) {
-		c.stopDaemon()
-	})
-}
-
-// stopDaemon stops the running daemon process.
-func (c *Cli) stopDaemon() {
-	pidData, err := os.ReadFile(c.pidFile)
-	if err != nil {
-		fmt.Println("Failed to read PID file:", err)
-		return
-	}
-	pid, err := strconv.Atoi(string(pidData))
-	if err != nil {
-		fmt.Println("Invalid PID:", err)
-		return
-	}
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		fmt.Println("Failed to find process:", err)
-		return
-	}
-	// Validasi proses: pastikan proses yang di-kill adalah proses daemon yang dimaksud
-	// Cek apakah proses masih berjalan dan merupakan child dari binary ini
-	// (Validasi lebih lanjut bisa menggunakan /proc di Linux, tapi di Go cross-platform terbatas)
-	err = process.Signal(syscall.Signal(0)) // Cek apakah proses masih hidup
-	if err != nil {
-		fmt.Println("Process is not running or already stopped.")
-		os.Remove(c.pidFile)
-		return
-	}
-	err = process.Signal(syscall.SIGTERM)
-	if err != nil {
-		fmt.Println("Failed to stop process:", err)
-		return
-	}
-	os.Remove(c.pidFile)
+	return c.cmdErr
 }

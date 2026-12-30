@@ -1,0 +1,15 @@
+# Build output
+/example/example
+*.exe
+*.test
+*.out
+
+# Runtime files written by the daemon (PID and log files)
+runtime/
+*.pid
+*.log
+
+# OS / editor files
+.DS_Store
+.idea/
+.vscode/
