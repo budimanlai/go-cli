@@ -32,10 +32,18 @@ stays source compatible; the behaviour changes are listed below.
 - **SIGHUP reload is race free and no longer leaks file watchers.** The configuration is validated
   and re-read into the same `*goconfig.Config` (`Config.Reload`) instead of replacing `c.Config`
   with a new instance (which leaked one fsnotify watcher and goroutine per SIGHUP). Reloads are
-  serialised; a file that fails to parse leaves the current values in place.
+  serialised; a file that fails to parse leaves the current values in place. The first load
+  (go-config v0.0.5 `Open`, which fills the values without its lock) never runs concurrently with
+  `OnLoop`: `RunLoop` loads configured files that nobody loaded before the first `OnLoop`, and
+  `ReloadConfig`/SIGHUP refuse a first load while `RunLoop` runs (`ErrConfigNotLoaded`). Calling
+  `LoadConfig`/`TryLoadConfig` again once loaded is a validated, locked reload, and the first load
+  is validated too, so a bad second file no longer leaves the config half filled.
 - **No data race on the shutdown flag.** The state is reset before the signal handlers are
   registered and kept in an atomic; the signal handlers and goroutines are released when
   `RunLoop` returns.
+- The Linux process start time no longer overflows after ~2.9 years of uptime (which disabled the
+  PID-reuse check), and two concurrent starts no longer report a starting daemon as a lock-less
+  legacy one (the PID file is inspected while holding its lock).
 - PID and log file paths are built with `filepath.Join`, so a `RuntimePath` without a trailing
   slash works.
 - The daemon is started from `os.Executable()` (no `PATH` lookup), keeping `argv[0]` so the daemon
@@ -56,6 +64,8 @@ stays source compatible; the behaviour changes are listed below.
   `RunLoop` and deferred functions in the handler now run on shutdown. A second SIGINT/SIGTERM
   uses the default signal action, so it terminates a hung `OnShutdown`.
 - `RunLoop` with a nil `OnLoop` waits for the shutdown (it used to return immediately).
+- `RunLoop` loads the configured files before the first `OnLoop` when nobody loaded them (a
+  failure is logged), and SIGHUP no longer performs a first load while the loop runs.
 - Stop waits for the daemon to exit and prints `Stopping daemon (pid N)...` / `Daemon stopped.`;
   start prints `Daemon started (pid N), log: <file>`.
 - The PID file is emptied, not deleted, when the daemon ends (deleting a lock file would let two
@@ -69,7 +79,7 @@ stays source compatible; the behaviour changes are listed below.
 
 - `Cli.Shutdown()` and `Cli.IsShuttingDown()` (safe from any goroutine).
 - `Cli.TryLoadConfig() error`, `Cli.ReloadConfig() error`, `Cli.Close() error`.
-- `CliOptions.StopTimeout`, `DefaultStopTimeout`, `MinTimeLoop`.
+- `CliOptions.StopTimeout`, `DefaultStopTimeout`, `MinTimeLoop`, `ErrConfigNotLoaded`.
 - `ErrCommandNotFound`, `CommandNotFoundError`, `ErrDaemonRunning`, `ErrDaemonNotRunning`,
   `ErrDaemonUnsupported`, `ErrLegacyDaemon`, `LegacyDaemonError`.
 

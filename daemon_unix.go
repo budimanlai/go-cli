@@ -67,12 +67,16 @@ func openPIDLockWait(path string, create bool, wait time.Duration) (*os.File, er
 	}
 }
 
+// lockedPIDReads is how many times readLockedPID reads an empty file (50ms
+// apart) before giving up.
+var lockedPIDReads = 20
+
 // readLockedPID reads the PID written by the daemon that holds the lock. The
 // daemon writes it right after taking the lock, so an empty file is retried
 // briefly.
 func readLockedPID(path string) (int, error) {
 	var lastErr error
-	for i := 0; i < 20; i++ {
+	for i := 0; i < lockedPIDReads; i++ {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return 0, err
@@ -82,7 +86,7 @@ func readLockedPID(path string) (int, error) {
 			return pid, nil
 		}
 		lastErr = err
-		if strings.TrimSpace(string(data)) != "" {
+		if strings.TrimSpace(string(data)) != "" || i == lockedPIDReads-1 {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -264,6 +268,32 @@ func (c *Cli) runDaemonChild(fdStr string, handler CliHandler) {
 	handler(c)
 }
 
+// preStartCheck refuses to start when a daemon holds the PID file lock or the
+// file names a live lock-less (v1.1.0) daemon. The unlocked file is inspected
+// while holding the lock, so a daemon that starts concurrently cannot write
+// its PID in between and be mistaken for a lock-less one.
+func (c *Cli) preStartCheck() error {
+	f, err := openPIDLockWait(c.pidFile, false, lockProbeWait)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case errors.Is(err, errLocked):
+		pid, _ := readLockedPID(c.pidFile)
+		return fmt.Errorf("%w (%s)", ErrDaemonRunning, pidText(pid))
+	case err != nil:
+		return err
+	}
+	defer f.Close()
+
+	switch pid, state, reason := c.inspectUnlockedPID(); state {
+	case pidLegacy:
+		return &LegacyDaemonError{PID: pid, Reason: "verified as this binary: run the stop command first"}
+	case pidUnverified:
+		return &LegacyDaemonError{PID: pid, Reason: reason}
+	}
+	return nil
+}
+
 // startDaemon starts `command` as a detached daemon process and waits until it
 // holds the PID file lock.
 func (c *Cli) startDaemon(command, startCmd string) error {
@@ -277,16 +307,8 @@ func (c *Cli) startDaemon(command, startCmd string) error {
 
 	// Friendly early check; the daemon itself re-checks under the lock, which
 	// is what actually prevents two daemons when two starts race.
-	if pid, running, err := c.daemonStatus(); err != nil {
+	if err := c.preStartCheck(); err != nil {
 		return err
-	} else if running {
-		return fmt.Errorf("%w (%s)", ErrDaemonRunning, pidText(pid))
-	}
-	switch pid, state, reason := c.inspectUnlockedPID(); state {
-	case pidLegacy:
-		return &LegacyDaemonError{PID: pid, Reason: "verified as this binary: run the stop command first"}
-	case pidUnverified:
-		return &LegacyDaemonError{PID: pid, Reason: reason}
 	}
 
 	exe, err := os.Executable()

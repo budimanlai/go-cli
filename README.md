@@ -67,6 +67,8 @@ package main
 
 import (
     "fmt"
+    "os"
+
     gocli "github.com/Volta-Global/go-cli"
     "github.com/Volta-Global/go-cli/example/commands"
 )
@@ -126,7 +128,8 @@ func Listen(c *gocli.Cli) {
 
 - `OnLoop` runs every `TimeLoop`; values below `gocli.MinTimeLoop` (2 seconds), including zero, are raised to 2 seconds. The first call happens one interval after `RunLoop` starts and calls never overlap.
 - The first SIGINT/SIGTERM (or `c.Shutdown()`) stops the loop: the `OnLoop` call in progress finishes, then `OnShutdown` runs, then `RunLoop` **returns** (it does not call `os.Exit`). A second SIGINT/SIGTERM uses the default signal action, so it terminates a hung `OnShutdown`.
-- SIGHUP calls `c.ReloadConfig()`: the files are validated first and re-read into the same `c.Config`, which stays safe to read from `OnLoop`.
+- If config files are set and were never loaded, `RunLoop` loads them before the first `OnLoop` call (a failure is logged).
+- SIGHUP calls `c.ReloadConfig()`: the files are validated first and re-read into the same `c.Config` under its lock, which stays safe to read from `OnLoop`. If the configuration was never loaded (the initial load failed), SIGHUP does not load it and logs `configuration was never loaded`; fix the file and restart.
 - `c.IsShuttingDown()` and `c.Shutdown()` are safe from any goroutine. The `IsShutdown` field is deprecated; it is only safe inside `OnLoop`/`OnShutdown` (setting it to `true` in `OnLoop` still stops the loop).
 - A panic in `OnShutdown` is recovered and logged; a panic in `OnLoop` is not recovered.
 
@@ -217,7 +220,10 @@ The library supports configuration files through the `go-config` dependency. You
 cli := gocli.NewCliWithConfig(gocli.CliOptions{
     ConfigFile: []string{"config/app.conf", "config/database.conf"},
 })
+cli.LoadConfig() // or TryLoadConfig() to get the error instead of a panic
 ```
+
+Load the configuration **before** other goroutines read `c.Config` (before `RunLoop`, which otherwise loads it itself). The first load fills `c.Config` without holding its lock (go-config v0.0.5), so it must not run concurrently with reads. Later loads (`LoadConfig`/`TryLoadConfig` again, `ReloadConfig`, SIGHUP) validate the files first and replace the values under the lock, so they are safe while `c.Config` is being read. `ReloadConfig` refuses to do a first load while `RunLoop` is running (`gocli.ErrConfigNotLoaded`). Call `cli.Close()` to release the config file watcher.
 
 ## Testing
 

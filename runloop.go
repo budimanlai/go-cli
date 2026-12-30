@@ -39,6 +39,13 @@ func (c *Cli) Shutdown() {
 	}
 }
 
+// loopActive reports whether a RunLoop is in progress.
+func (c *Cli) loopActive() bool {
+	c.runMu.Lock()
+	defer c.runMu.Unlock()
+	return c.cancelRun != nil
+}
+
 // IsShuttingDown reports whether Shutdown was called or a termination signal
 // was received during the current RunLoop. It is safe to call from any
 // goroutine.
@@ -59,7 +66,9 @@ func (c *Cli) IsShuttingDown() bool { return c.shutdown.Load() }
 // signal the default signal behaviour is restored, so a second SIGINT/SIGTERM
 // terminates the process if OnShutdown hangs.
 //
-// SIGHUP reloads the configuration with ReloadConfig, one reload at a time.
+// When config files are set and nobody loaded them yet, RunLoop loads them
+// before the first OnLoop call. SIGHUP reloads the configuration with
+// ReloadConfig, one reload at a time.
 //
 // When OnLoop is nil RunLoop just waits for the shutdown. A panic in OnLoop is
 // not recovered; a panic in OnShutdown is recovered and logged.
@@ -70,6 +79,15 @@ func (c *Cli) RunLoop(handler CliRunLoop) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Load the configuration now if nobody did: the first load is not safe
+	// against concurrent reads, so it must not happen later (on SIGHUP)
+	// while OnLoop may be reading c.Config.
+	if len(c.configFile) > 0 && !c.loaded.Load() {
+		if err := c.TryLoadConfig(); err != nil {
+			c.Log("Failed to load configuration:", err)
+		}
+	}
 
 	// Reset the state before any signal can be delivered, so a signal received
 	// right after registration is never lost.
