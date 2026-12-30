@@ -64,7 +64,7 @@ stays source compatible; the behaviour changes are listed below.
   uses the default signal action, so it terminates a hung `OnShutdown`.
 - `RunLoop` with a nil `OnLoop` waits for the shutdown (it used to return immediately).
 - `RunLoop` loads the configured files before the first `OnLoop` when nobody loaded them (a
-  failure is logged), and SIGHUP no longer performs a first load while the loop runs.
+  failure is logged).
 - Stop waits for the daemon to exit and prints `Stopping daemon (pid N)...` / `Daemon stopped.`;
   start prints `Daemon started (pid N), log: <file>`.
 - The PID file is emptied, not deleted, when the daemon ends (deleting a lock file would let two
