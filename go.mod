@@ -1,10 +1,10 @@
-module github.com/Volta-Global/go-cli
+module github.com/budimanlai/go-cli
 
 go 1.23
 
 require (
-	github.com/Volta-Global/go-args v0.0.2
-	github.com/Volta-Global/go-config v0.0.6
+	github.com/budimanlai/go-args v0.0.1
+	github.com/budimanlai/go-config v0.0.6
 	github.com/stretchr/testify v1.5.1
 )
 

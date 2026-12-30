@@ -1,7 +1,7 @@
 # Go-CLI
 
 [![Go Version](https://img.shields.io/badge/Go-1.23-blue.svg)](https://golang.org/)
-[![Go Reference](https://pkg.go.dev/badge/github.com/Volta-Global/go-cli.svg)](https://pkg.go.dev/github.com/Volta-Global/go-cli)
+[![Go Reference](https://pkg.go.dev/badge/github.com/budimanlai/go-cli.svg)](https://pkg.go.dev/github.com/budimanlai/go-cli)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 
 Go-CLI is a powerful and easy-to-use library for creating command-line interface (CLI) applications in Go. This library provides comprehensive features to simplify CLI development, including argument parsing, sub-commands, configuration management and background services (daemon start/stop with a locked PID file).
@@ -20,13 +20,13 @@ Go-CLI is a powerful and easy-to-use library for creating command-line interface
 ## Installation
 
 ```bash
-go get github.com/Volta-Global/go-cli
+go get github.com/budimanlai/go-cli
 ```
 
 ## Dependencies
 
-- `github.com/Volta-Global/go-args v0.0.2` - Command-line argument parsing
-- `github.com/Volta-Global/go-config v0.0.6` - Configuration management
+- `github.com/budimanlai/go-args v0.0.1` - Command-line argument parsing
+- `github.com/budimanlai/go-config v0.0.6` - Configuration management
 
 ## Quick Start
 
@@ -39,7 +39,7 @@ import (
     "fmt"
     "os"
 
-    gocli "github.com/Volta-Global/go-cli"
+    gocli "github.com/budimanlai/go-cli"
 )
 
 func main() {
@@ -69,8 +69,8 @@ import (
     "fmt"
     "os"
 
-    gocli "github.com/Volta-Global/go-cli"
-    "github.com/Volta-Global/go-cli/example/commands"
+    gocli "github.com/budimanlai/go-cli"
+    "github.com/budimanlai/go-cli/example/commands"
 )
 
 func main() {
@@ -258,6 +258,6 @@ This project is licensed under the MIT License.
 
 ## Links
 
-- [GitHub Repository](https://github.com/Volta-Global/go-cli)
-- [Go Package Documentation](https://pkg.go.dev/github.com/Volta-Global/go-cli)
-- [Examples](https://github.com/Volta-Global/go-cli/tree/main/example)
+- [GitHub Repository](https://github.com/budimanlai/go-cli)
+- [Go Package Documentation](https://pkg.go.dev/github.com/budimanlai/go-cli)
+- [Examples](https://github.com/budimanlai/go-cli/tree/main/example)

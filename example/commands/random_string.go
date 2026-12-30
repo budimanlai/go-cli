@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math/big"
 
-	gocli "github.com/Volta-Global/go-cli"
+	gocli "github.com/budimanlai/go-cli"
 )
 
 const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"

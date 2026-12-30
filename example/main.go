@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 
-	gocli "github.com/Volta-Global/go-cli"
-	"github.com/Volta-Global/go-cli/example/commands"
+	gocli "github.com/budimanlai/go-cli"
+	"github.com/budimanlai/go-cli/example/commands"
 )
 
 func main() {

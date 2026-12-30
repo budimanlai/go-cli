@@ -1,7 +1,7 @@
-github.com/Volta-Global/go-args v0.0.2 h1:b0Z9KuJTltc5bSb453skEeIyEgvUfAcDX0n42ByVcak=
-github.com/Volta-Global/go-args v0.0.2/go.mod h1:QYC4O2Xpj/DlZPS+BdD+VXgOhksF3dEh9qiKBKEj5q8=
-github.com/Volta-Global/go-config v0.0.6 h1:hnGySGQ4+z7WKk8ihTzGMiLwvxWGmlkHr5jjp8YYSDc=
-github.com/Volta-Global/go-config v0.0.6/go.mod h1:2i8FK9Of6h26gffP4S2jCuoiZmILabBXCci6PG4Fofo=
+github.com/budimanlai/go-args v0.0.1 h1:4prgT5lq4NdUU7GSrb7v5gGYajZD0v9v1s79DAWjwuI=
+github.com/budimanlai/go-args v0.0.1/go.mod h1:b0bfforNqR+7uI0xslP67t+5pztrU0vUnCTzeqXnS8o=
+github.com/budimanlai/go-config v0.0.6 h1:PNXQ1hTyaPSxQGs/MJdhzJpfI7kWCshYjLIRfuLcwlA=
+github.com/budimanlai/go-config v0.0.6/go.mod h1:cNdJ3Pd/OSNrPekYRAymhlxsYl0ebHP17r+sMzyBI5Y=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/fsnotify/fsnotify v1.9.0 h1:2Ml+OJNzbYCTzsxtv8vKSFD9PbJjmhYF14k/jKC7S9k=
