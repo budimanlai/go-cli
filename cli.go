@@ -137,19 +137,13 @@ func (c *Cli) LoadConfig() {
 	}
 }
 
-// ErrConfigNotLoaded is wrapped by the error ReloadConfig returns when it is
-// called during RunLoop for a configuration that was never loaded.
-var ErrConfigNotLoaded = errors.New("configuration was never loaded")
-
 // TryLoadConfig loads the configuration files specified in the Cli instance and
 // returns the error instead of panicking. It does nothing when no config file
-// was configured.
+// was configured. Calling it again re-reads the files like ReloadConfig.
 //
-// The first load fills c.Config in place without holding its lock (go-config
-// v0.0.5), so it must happen before other goroutines read c.Config: call it
-// before RunLoop (RunLoop also does it when nobody did) or before starting
-// such goroutines. Later calls re-read the files like ReloadConfig, which is
-// safe while c.Config is being read.
+// It is safe while other goroutines read c.Config: go-config (v0.0.6+) parses
+// the files into a new map and swaps it in under its lock, and a failed load
+// leaves the previous values in place.
 func (c *Cli) TryLoadConfig() error {
 	if len(c.configFile) == 0 {
 		return nil
@@ -161,14 +155,10 @@ func (c *Cli) TryLoadConfig() error {
 	return c.loadLocked()
 }
 
-// ReloadConfig re-reads the configuration files into c.Config. The files are
-// validated first, so a file that fails to parse leaves the current values in
-// place. c.Config keeps pointing to the same *goconfig.Config and the values
-// are replaced under its lock, so callers can keep reading it while a reload
-// happens. RunLoop calls this on SIGHUP.
-//
-// During RunLoop it refuses (ErrConfigNotLoaded) when the configuration was
-// never loaded, because the first load is not safe against concurrent reads.
+// ReloadConfig re-reads the configuration files into c.Config, loading them
+// if that never happened. A file that fails to parse leaves the current values
+// in place. c.Config keeps pointing to the same *goconfig.Config, so callers
+// can keep reading it while a reload happens. RunLoop calls this on SIGHUP.
 func (c *Cli) ReloadConfig() error {
 	if len(c.configFile) == 0 {
 		return errors.New("no config file configured")
@@ -177,31 +167,15 @@ func (c *Cli) ReloadConfig() error {
 	c.configMu.Lock()
 	defer c.configMu.Unlock()
 
-	if !c.loaded.Load() && c.loopActive() {
-		return fmt.Errorf("%w: load it before RunLoop starts (fix the config file and restart)", ErrConfigNotLoaded)
-	}
 	return c.loadLocked()
 }
 
 // loadLocked loads or reloads the configuration; c.configMu must be held.
 func (c *Cli) loadLocked() error {
-	// Validate with a throw-away instance first, so a broken file never
-	// leaves c.Config half filled. Close releases the file watcher that Open
-	// starts.
-	tmp := &goconfig.Config{}
-	e := tmp.Open(c.configFile...)
-	_ = tmp.Close()
-	if e != nil {
-		return e
-	}
-
 	if c.loaded.Load() {
-		// Reload replaces the values while holding the config lock.
+		// Re-read the files already opened, without touching the watcher.
 		return c.Config.Reload()
 	}
-
-	// First load: Open writes without the config lock (go-config v0.0.5),
-	// see TryLoadConfig.
 	if e := c.Config.Open(c.configFile...); e != nil {
 		return e
 	}

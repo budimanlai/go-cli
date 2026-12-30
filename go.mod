@@ -4,7 +4,7 @@ go 1.23
 
 require (
 	github.com/Volta-Global/go-args v0.0.2
-	github.com/Volta-Global/go-config v0.0.5
+	github.com/Volta-Global/go-config v0.0.6
 	github.com/stretchr/testify v1.5.1
 )
 

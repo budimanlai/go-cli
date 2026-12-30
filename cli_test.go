@@ -95,15 +95,56 @@ func TestReloadConfigKeepsInstanceAndLoadsOnFirstUse(t *testing.T) {
 }
 
 func TestReloadConfigInvalidFileKeepsValues(t *testing.T) {
-	path := writeConfig(t, testConfig)
+	path := filepath.Join(t.TempDir(), "main.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"database":{"hostname":"127.0.0.1"}}`), 0o600))
 	cli := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
 	cli.LoadConfig()
 	t.Cleanup(func() { _ = cli.Close() })
+	before := cli.Config
 
-	// Point the Cli at a file that cannot be read: validation fails before
-	// the live config is touched.
-	cli.configFile = []string{filepath.Join(t.TempDir(), "missing.conf")}
+	// A broken file: the reload fails and the current values stay
+	// (go-config v0.0.6 parses into a new map before swapping it in).
+	require.NoError(t, os.WriteFile(path, []byte(`{"database":`), 0o600))
 	assert.Error(t, cli.ReloadConfig())
+	assert.Same(t, before, cli.Config)
+	assert.Equal(t, "127.0.0.1", cli.Config.GetString("database.hostname"))
+
+	require.NoError(t, os.WriteFile(path, []byte(`{"database":{"hostname":"10.0.0.1"}}`), 0o600))
+	require.NoError(t, cli.ReloadConfig())
+	assert.Equal(t, "10.0.0.1", cli.Config.GetString("database.hostname"))
+}
+
+// The first load can run while other goroutines already read c.Config (the
+// race the audit found with go-config v0.0.5; run with -race).
+func TestFirstLoadWithConcurrentReads(t *testing.T) {
+	path := writeConfig(t, testConfig)
+	cli := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
+	t.Cleanup(func() { _ = cli.Close() })
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if v := cli.Config.GetString("database.hostname"); v != "" && v != "127.0.0.1" {
+						t.Errorf("unexpected value %q", v)
+					}
+				}
+			}
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, cli.TryLoadConfig())
+	time.Sleep(5 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
 	assert.Equal(t, "127.0.0.1", cli.Config.GetString("database.hostname"))
 }
 

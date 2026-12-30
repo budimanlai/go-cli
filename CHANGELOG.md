@@ -29,15 +29,14 @@ stays source compatible; the behaviour changes are listed below.
 - **`OnShutdown` runs after `OnLoop`, not concurrently with it.** SIGINT/SIGTERM now stop the loop;
   the `OnLoop` call in progress finishes, then `OnShutdown` runs, then `RunLoop` returns. The
   misuse of `sync.WaitGroup` (concurrent `Add`/`Wait`) is gone.
-- **SIGHUP reload is race free and no longer leaks file watchers.** The configuration is validated
-  and re-read into the same `*goconfig.Config` (`Config.Reload`) instead of replacing `c.Config`
-  with a new instance (which leaked one fsnotify watcher and goroutine per SIGHUP). Reloads are
-  serialised; a file that fails to parse leaves the current values in place. The first load
-  (go-config v0.0.5 `Open`, which fills the values without its lock) never runs concurrently with
-  `OnLoop`: `RunLoop` loads configured files that nobody loaded before the first `OnLoop`, and
-  `ReloadConfig`/SIGHUP refuse a first load while `RunLoop` runs (`ErrConfigNotLoaded`). Calling
-  `LoadConfig`/`TryLoadConfig` again once loaded is a validated, locked reload, and the first load
-  is validated too, so a bad second file no longer leaves the config half filled.
+- **SIGHUP reload is race free and no longer leaks file watchers.** The configuration is re-read
+  into the same `*goconfig.Config` (`Config.Reload`) instead of replacing `c.Config` with a new
+  instance (which leaked one fsnotify watcher and goroutine per SIGHUP). Reloads are serialised.
+  With go-config v0.0.6, `Open` and `Reload` parse into a new map and swap it in under the config
+  lock, and a file that fails to parse leaves the current values in place. Loading (first load
+  included) is therefore safe while `OnLoop` or other goroutines read `c.Config`. With v0.0.5 the
+  first load filled the map without the lock ("concurrent map read and map write").
+  `LoadConfig`/`TryLoadConfig` called again once loaded do a `Reload`.
 - **No data race on the shutdown flag.** The state is reset before the signal handlers are
   registered and kept in an atomic; the signal handlers and goroutines are released when
   `RunLoop` returns.
@@ -79,7 +78,7 @@ stays source compatible; the behaviour changes are listed below.
 
 - `Cli.Shutdown()` and `Cli.IsShuttingDown()` (safe from any goroutine).
 - `Cli.TryLoadConfig() error`, `Cli.ReloadConfig() error`, `Cli.Close() error`.
-- `CliOptions.StopTimeout`, `DefaultStopTimeout`, `MinTimeLoop`, `ErrConfigNotLoaded`.
+- `CliOptions.StopTimeout`, `DefaultStopTimeout`, `MinTimeLoop`.
 - `ErrCommandNotFound`, `CommandNotFoundError`, `ErrDaemonRunning`, `ErrDaemonNotRunning`,
   `ErrDaemonUnsupported`, `ErrLegacyDaemon`, `LegacyDaemonError`.
 
@@ -127,5 +126,15 @@ stays source compatible; the behaviour changes are listed below.
   cannot see the old daemon; stop that one with the old binary.
 - Programs that want a non-zero exit code for an unknown command should `os.Exit(1)` when `Run`
   returns an error.
-- Still uses go-config v0.0.5. Its `Reload` clears the values before re-reading; go-cli validates
-  the files first, but the go-config file watcher (which also reloads on every write) is unchanged.
+- **go-config is now v0.0.6** (from v0.0.5); see its CHANGELOG. Notes for go-cli users:
+  - An INI `include` that points outside the main file's directory, an include cycle, or nesting
+    deeper than 10 levels now makes `Open` fail. Since `LoadConfig` (and `AutoLoadConfig`) panic on
+    error, the service will not start. Check `grep -rnE '^\s*include\s' <config dir>` before
+    deploying. JSON configs are not affected.
+  - JSON `null` no longer creates a key (it used to be the string `"<nil>"`). Large JSON integers
+    are kept exact instead of scientific notation. INI keys/sections containing `-` are now parsed.
+  - `"t"`/`"f"` stay strings in `GetAllAsInterface`/`MapToStruct*`; `GetBool` still accepts them.
+  - A failed `Open`/`Reload` keeps the previous values. The file watcher also survives atomic saves
+    and symlink swaps.
+  - go-api-common (JSON `config/main.json`, read only with `GetString`/`GetStringOr`/`GetIntOr`) reads
+    the same 72 keys with identical values under v0.0.5 and v0.0.6.

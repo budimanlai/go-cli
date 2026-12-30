@@ -140,9 +140,11 @@ func TestRunLoopSIGHUPWithConfigNotLoadedByCaller(t *testing.T) {
 	assert.NotContains(t, out.String(), "Failed to load configuration")
 }
 
-// When the initial load failed, SIGHUP must not do the (unsafe) first load
-// while the loop runs: it is refused with a clear message.
-func TestRunLoopSIGHUPRefusesFirstLoadDuringLoop(t *testing.T) {
+// When the initial load failed, a later SIGHUP does the first load while
+// OnLoop keeps reading c.Config (run with -race). With go-config v0.0.5 this
+// was "concurrent map read and map write"; v0.0.6 swaps the values in under
+// its lock.
+func TestRunLoopSIGHUPFirstLoadDuringLoop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "main.conf") // created after RunLoop started
 	c := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
 	t.Cleanup(func() { _ = c.Close() })
@@ -150,22 +152,31 @@ func TestRunLoopSIGHUPRefusesFirstLoadDuringLoop(t *testing.T) {
 	c.logOut = out
 
 	var sent atomic.Bool
+	var seen atomic.Bool
 	done := runLoopAsync(t, c, CliRunLoop{
 		OnLoop: func() {
 			if !sent.Swap(true) {
 				assert.NoError(t, os.WriteFile(path, []byte(testConfig), 0o600))
 				assert.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGHUP))
 			}
-			_ = c.Config.GetString("database.hostname")
-			if strings.Contains(out.String(), ErrConfigNotLoaded.Error()) {
+			for end := time.Now().Add(20 * time.Millisecond); time.Now().Before(end); {
+				switch c.Config.GetString("database.hostname") {
+				case "127.0.0.1":
+					seen.Store(true)
+				case "":
+				default:
+					t.Error("unexpected value")
+				}
+			}
+			if seen.Load() && strings.Contains(out.String(), "Configuration successfully reloaded.") {
 				c.Shutdown()
 			}
 		},
 	})
 	waitDone(t, done, 5*time.Second)
 
-	assert.Contains(t, out.String(), "Failed to load configuration")
-	assert.Equal(t, "", c.Config.GetString("database.hostname"))
+	assert.Contains(t, out.String(), "Failed to load configuration", "the initial load failure is logged")
+	assert.Equal(t, "127.0.0.1", c.Config.GetString("database.hostname"))
 }
 
 // --- PID file and stop -----------------------------------------------------

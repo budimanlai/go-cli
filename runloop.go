@@ -39,13 +39,6 @@ func (c *Cli) Shutdown() {
 	}
 }
 
-// loopActive reports whether a RunLoop is in progress.
-func (c *Cli) loopActive() bool {
-	c.runMu.Lock()
-	defer c.runMu.Unlock()
-	return c.cancelRun != nil
-}
-
 // IsShuttingDown reports whether Shutdown was called or a termination signal
 // was received during the current RunLoop. It is safe to call from any
 // goroutine.
@@ -80,9 +73,8 @@ func (c *Cli) RunLoop(handler CliRunLoop) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Load the configuration now if nobody did: the first load is not safe
-	// against concurrent reads, so it must not happen later (on SIGHUP)
-	// while OnLoop may be reading c.Config.
+	// Load the configuration now if nobody did, so it is available from the
+	// first OnLoop call.
 	if len(c.configFile) > 0 && !c.loaded.Load() {
 		if err := c.TryLoadConfig(); err != nil {
 			c.Log("Failed to load configuration:", err)

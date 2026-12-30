@@ -1,7 +1,6 @@
 package gocli
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -225,12 +224,27 @@ func TestRunLoopLoadsConfigBeforeFirstOnLoop(t *testing.T) {
 	assert.Equal(t, "127.0.0.1", first)
 }
 
-func TestReloadConfigDuringLoopRefusesFirstLoad(t *testing.T) {
+func TestReloadConfigFirstLoadDuringLoop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "main.conf")
 	c := NewCliWithConfig(CliOptions{ConfigFile: []string{path}})
 	t.Cleanup(func() { _ = c.Close() })
 	out := &syncBuffer{}
 	c.logOut = out
+
+	// A reader that runs during the whole loop (run with -race).
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = c.Config.GetString("database.hostname")
+			}
+		}
+	}()
 
 	var err error
 	done := runLoopAsync(t, c, CliRunLoop{OnLoop: func() {
@@ -241,12 +255,10 @@ func TestReloadConfigDuringLoopRefusesFirstLoad(t *testing.T) {
 		c.Shutdown()
 	}})
 	waitDone(t, done, 2*time.Second)
+	close(stop)
+	<-readerDone
 
 	assert.Contains(t, out.String(), "Failed to load configuration", "initial load failure is logged")
-	assert.True(t, errors.Is(err, ErrConfigNotLoaded), "got %v", err)
-	assert.Equal(t, "", c.Config.GetString("database.hostname"))
-
-	// Outside the loop the first load is allowed again.
-	require.NoError(t, c.ReloadConfig())
+	assert.NoError(t, err)
 	assert.Equal(t, "127.0.0.1", c.Config.GetString("database.hostname"))
 }
