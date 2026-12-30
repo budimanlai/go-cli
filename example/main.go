@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 
 	gocli "github.com/Volta-Global/go-cli"
 	"github.com/Volta-Global/go-cli/example/commands"
@@ -21,8 +22,10 @@ func main() {
 	cli.StartService("run", "mulai", commands.Listen)
 	cli.StopService("berhenti")
 
-	e := cli.Run()
-	if e != nil {
-		fmt.Println(e.Error())
+	// Run returns an error for an unknown command and when start/stop fail;
+	// exit non-zero so scripts and cron notice.
+	if err := cli.Run(); err != nil {
+		fmt.Println(err.Error())
+		os.Exit(1)
 	}
 }

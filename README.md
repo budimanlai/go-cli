@@ -2,9 +2,9 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.23-blue.svg)](https://golang.org/)
 [![Go Reference](https://pkg.go.dev/badge/github.com/Volta-Global/go-cli.svg)](https://pkg.go.dev/github.com/Volta-Global/go-cli)
-[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+![License](https://img.shields.io/badge/License-MIT-green.svg)
 
-Go-CLI is a powerful and easy-to-use library for creating command-line interface (CLI) applications in Go. This library provides comprehensive features to simplify CLI development, including argument parsing, sub-commands, configuration management, background services, and automatic help generation.
+Go-CLI is a powerful and easy-to-use library for creating command-line interface (CLI) applications in Go. This library provides comprehensive features to simplify CLI development, including argument parsing, sub-commands, configuration management and background services (daemon start/stop with a locked PID file).
 
 ## Features
 
@@ -13,9 +13,9 @@ Go-CLI is a powerful and easy-to-use library for creating command-line interface
 - 🔧 **Configuration Management**: Load configuration from files with hot-reload support
 - 🏃 **Sub-commands**: Support for multiple commands and aliases
 - 🔄 **Background Services**: Run services with graceful shutdown
-- 📊 **Logging**: Built-in logging with configurable output
-- 🛡️ **Signal Handling**: Proper signal handling for graceful shutdown
-- 🔧 **Runtime Management**: PID file management and process control
+- 📊 **Logging**: Timestamped logging, one complete line per call
+- 🛡️ **Signal Handling**: SIGINT/SIGTERM graceful shutdown, SIGHUP config reload
+- 🔧 **Runtime Management**: Locked PID file, single daemon instance, safe stop
 
 ## Installation
 
@@ -37,6 +37,8 @@ package main
 
 import (
     "fmt"
+    "os"
+
     gocli "github.com/Volta-Global/go-cli"
 )
 
@@ -49,9 +51,11 @@ func main() {
         c.Log("Hello, World!")
     })
     
-    // Run the CLI
+    // Run the CLI. Run returns an error for an unknown command
+    // ("Command 'x' not found") and when the start/stop commands fail.
     if err := cli.Run(); err != nil {
         fmt.Println(err.Error())
+        os.Exit(1)
     }
 }
 ```
@@ -85,12 +89,14 @@ func main() {
         c.Log("Application is running")
     })
     
-    // Start background service
+    // "run" runs the service in the foreground (e.g. under supervisor/systemd),
+    // "mulai" starts "run" as a background daemon, "stop" stops that daemon.
     cli.StartService("run", "mulai", commands.Listen)
     cli.StopService("stop")
 
     if err := cli.Run(); err != nil {
         fmt.Println(err.Error())
+        os.Exit(1)
     }
 }
 ```
@@ -108,12 +114,38 @@ func Listen(c *gocli.Cli) {
             c.Log("Service shutting down...")
             // Cleanup logic here
         },
-        TimeLoop: 5 * time.Second, // Run every 5 seconds
+        TimeLoop: 5 * time.Second, // Run every 5 seconds (minimum 2 seconds)
     }
     
-    c.RunLoop(handler)
+    c.RunLoop(handler) // returns after OnShutdown has run
+    // code here runs on shutdown too (deferred cleanup, final logs, ...)
 }
 ```
+
+`RunLoop` behaviour:
+
+- `OnLoop` runs every `TimeLoop`; values below `gocli.MinTimeLoop` (2 seconds), including zero, are raised to 2 seconds. The first call happens one interval after `RunLoop` starts and calls never overlap.
+- The first SIGINT/SIGTERM (or `c.Shutdown()`) stops the loop: the `OnLoop` call in progress finishes, then `OnShutdown` runs, then `RunLoop` **returns** (it does not call `os.Exit`). A second SIGINT/SIGTERM uses the default signal action, so it terminates a hung `OnShutdown`.
+- SIGHUP calls `c.ReloadConfig()`: the files are validated first and re-read into the same `c.Config`, which stays safe to read from `OnLoop`.
+- `c.IsShuttingDown()` and `c.Shutdown()` are safe from any goroutine. The `IsShutdown` field is deprecated; it is only safe inside `OnLoop`/`OnShutdown` (setting it to `true` in `OnLoop` still stops the loop).
+- A panic in `OnShutdown` is recovered and logged; a panic in `OnLoop` is not recovered.
+
+### Daemon mode
+
+`StartService(command, startCmd, handler)` registers two commands:
+
+- `command` runs `handler` in the foreground. This is what supervisor/systemd should run; it does not touch the PID file.
+- `startCmd` starts `command` as a detached daemon (`setsid`) and waits until it is ready. Arguments are forwarded, e.g. `./app port=8080 start` runs `./app port=8080 run`. Output goes to `<RuntimePath>/<binary>.log`.
+
+The daemon writes its PID to `<RuntimePath>/<binary>.pid` and holds an exclusive lock on it while it runs:
+
+- a second `startCmd` fails with `gocli.ErrDaemonRunning` while the daemon runs;
+- `StopService(stopCmd)` sends SIGTERM only to the process holding the lock, then waits up to `CliOptions.StopTimeout` (default 30s) for it to exit. A PID file that nobody holds is stale: it is cleared and nothing is signalled (`gocli.ErrDaemonNotRunning`);
+- when the daemon ends the PID file is emptied, not deleted.
+
+One daemon per binary name and runtime directory. Daemon mode is available on Linux, macOS and the BSDs; elsewhere start/stop return `gocli.ErrDaemonUnsupported`.
+
+**Upgrading from v1.1.0:** daemons started by v1.1.0 do not hold the lock, so stop them with the old binary before switching.
 
 ## API Reference
 
@@ -126,10 +158,12 @@ The main CLI application instance.
 Configuration options for CLI initialization:
 ```go
 type CliOptions struct {
-    AppName     string   // Application name
-    Version     string   // Application version
-    ConfigFile  []string // Configuration file paths
-    RuntimePath string   // Runtime directory path
+    AppName        string        // Application name
+    Version        string        // Application version
+    ConfigFile     []string      // Configuration file paths
+    AutoLoadConfig bool          // Load ConfigFile in NewCliWithConfig (panics on error)
+    RuntimePath    string        // Runtime directory for PID/log files (default "runtime/")
+    StopTimeout    time.Duration // How long the stop command waits (default 30s)
 }
 ```
 
@@ -139,7 +173,7 @@ Configuration for background service loops:
 type CliRunLoop struct {
     OnLoop     func()        // Function called in each loop iteration
     OnShutdown func()        // Function called on graceful shutdown
-    TimeLoop   time.Duration // Interval between loop iterations
+    TimeLoop   time.Duration // Interval between loop iterations (minimum 2s)
 }
 ```
 
@@ -149,12 +183,18 @@ type CliRunLoop struct {
 - `NewCliWithConfig(options CliOptions) *Cli` - Create CLI with custom configuration
 - `AddCommand(command string, handler CliHandler)` - Add a command
 - `AddCommandAndAlias(command, alias string, handler CliHandler)` - Add command with alias
-- `StartService(command, alias string, handler CliHandler)` - Add background service command
-- `StopService(command string)` - Add stop service command
-- `Run() error` - Run the CLI application
-- `RunLoop(handler CliRunLoop)` - Run background service loop
-- `LoadConfig()` - Load configuration from files
+- `StartService(command, startCmd string, handler CliHandler)` - Add a service command and the command that starts it as a daemon
+- `StopService(stopCmd string)` - Add the command that stops the daemon
+- `Run() error` - Run the command; returns `*CommandNotFoundError` (`errors.Is(err, gocli.ErrCommandNotFound)`) for an unknown command, and the start/stop errors
+- `RunLoop(handler CliRunLoop)` - Run a loop until SIGINT/SIGTERM or `Shutdown()`
+- `Shutdown()` / `IsShuttingDown() bool` - Stop the running loop / check whether it is stopping
+- `LoadConfig()` - Load configuration from files (panics on error); `TryLoadConfig() error` returns the error
+- `ReloadConfig() error` - Re-read the configuration into the same `Config` (used on SIGHUP)
+- `Close() error` - Release the config file watcher
+- `RuntimePath() string` - Runtime directory
 - `Log(message ...interface{})` - Log messages with timestamp
+
+Built-in command: `version` / `v` prints the application name and version. There is no automatic `help` command.
 
 ## Example Commands
 
@@ -180,8 +220,8 @@ cli := gocli.NewCliWithConfig(gocli.CliOptions{
 Run the test suite:
 
 ```bash
-# Run all tests
-go test ./...
+# Run all tests (with the race detector)
+go test -race ./...
 
 # Run tests with verbose output
 go test -v ./...
@@ -200,15 +240,11 @@ go test -run TestNewCli
 
 ## Changelog
 
-### v0.0.4 (Latest)
-- Updated go-config dependency to v0.0.4
-- Improved test coverage and reliability
-- Enhanced error handling
-- Better signal handling for graceful shutdown
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License.
 
 ## Links
 
